@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "go-template-local": {
+      "type": "remote",
+      "url": "http://localhost:8080/sse",
+      "headers": {
+        "Authorization": "Bearer ${MITHLOND_ACCESS_TOKEN}"
+      }
+    }
+  }
+}

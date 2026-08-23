@@ -1,0 +1,20 @@
+# Binaries
+bin/
+mcp-server
+
+# Env files
+.env
+.env.local
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# Node / Site
+node_modules/
+dist/
+.astro/
+
+# OS
+.DS_Store

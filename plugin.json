@@ -1,0 +1,22 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "mcp-server-go-template",
+  "version": "1.0.0",
+  "description": "Production-grade, dual-transport, zero-trust Model Context Protocol (MCP) server starter template in Go",
+  "author": {
+    "name": "G. H. Chinoy",
+    "url": "https://github.com/ghchinoy"
+  },
+  "homepage": "https://github.com/ghchinoy/mcp-server-go-template",
+  "repository": "https://github.com/ghchinoy/mcp-server-go-template",
+  "license": "Apache-2.0",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "go",
+    "golang",
+    "streamable-http",
+    "oauth2",
+    "ai-agents"
+  ]
+}
