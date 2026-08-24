@@ -1,6 +1,6 @@
 # Architecture Deep Dive: mcp-server-go-template
 
-This document outlines the technical design of `mcp-server-go-template`, covering the dual-transport multiplexer, stateless request handling, and zero-trust authentication pipeline.
+This document outlines the technical design of `mcp-server-go-template`, covering the dual-transport multiplexer, stateless request handling, zero-trust authentication pipeline, and granular per-tool scope gating.
 
 ---
 
@@ -28,11 +28,20 @@ Incoming Client Request (Cursor / OpenCode / Claude / Spark)
              ┌─────────────────────────────┐
              │    RequireBearer Middleware │
              │  (HMAC-SHA256 JWT Validate) │
+             │   (ContextWithClaims Stash) │
              └──────────────┬──────────────┘
                             ▼
              ┌─────────────────────────────┐
              │      MCP Server Router      │
-             │  (echo, dictionary_lookup)  │
+             │                             │
+             │  ┌───────────────────────┐  │
+             │  │   Baseline Tools      │  │
+             │  │   (echo, dict_lookup) │  │
+             │  └───────────────────────┘  │
+             │  ┌───────────────────────┐  │
+             │  │ RequireScope Decorator│  │
+             │  │ (admin_purge_cache)   │  │
+             │  └───────────────────────┘  │
              └─────────────────────────────┘
 ```
 
@@ -71,3 +80,13 @@ The server acts as both an **OAuth 2.1 Resource Server** and an **Authorization 
 - **RFC 7591:** `POST /api/oauth/register` enables public dynamic client registration for clients like Gemini Spark.
 - **RFC 7636:** PKCE S256 code verifier verification on `/api/oauth/token`.
 - **SSRF Defense:** `SafeHTTPClient()` ensures outbound requests when resolving client metadata URLs never connect to internal or private IP subnets.
+
+---
+
+## 5. Granular Tool Authorization & Least Privilege
+
+Authentication (verifying identity) is decoupled from Authorization (verifying tool permissions):
+
+1. **Ingress Claims Injection:** `RequireBearer` parses the Bearer JWT, validates its HMAC signature and expiration, and injects the parsed `jwt.MapClaims` into the Go `context.Context` via `ContextWithClaims(r.Context(), claims)`.
+2. **Generic Scope Decorators:** Individual tool handlers wrap execution logic using `RequireScope[In, Out](requiredScope, handler)`.
+3. **Execution Boundary:** When an unprivileged caller attempts to execute a restricted tool (e.g. calling `admin_purge_cache` with only `tools:read`), `RequireScope` intercepts the call, halts execution before touching application business logic, and emits an actionable `CallToolResult{IsError: true}` payload.

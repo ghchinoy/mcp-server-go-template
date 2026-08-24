@@ -68,16 +68,17 @@ digraph MCPArchitectureLight {
 
     // Tool Handlers
     subgraph cluster_tools {
-        label="Registered MCP Tools (Dual-Emit)";
+        label="Registered MCP Tools (Dual-Emit & Scopes)";
         fontcolor="#166534";
         fontsize=12;
         style="rounded";
         color="#16A34A";
         bgcolor="#F0FDF4";
 
-        tool_echo   [label="echo\n(Text payload echo)", fillcolor="#FFFFFF", color="#16A34A", fontcolor="#0F172A"];
-        tool_dict   [label="dictionary_lookup\n(Vocabulary & grammar search)", fillcolor="#FFFFFF", color="#16A34A", fontcolor="#0F172A"];
-        tool_sys    [label="system_info\n(Runtime diagnostics & uptime)", fillcolor="#FFFFFF", color="#16A34A", fontcolor="#0F172A"];
+        tool_echo   [label="echo\n(Text payload echo)\n[tools:read]", fillcolor="#FFFFFF", color="#16A34A", fontcolor="#0F172A"];
+        tool_dict   [label="dictionary_lookup\n(Vocabulary & grammar search)\n[tools:read]", fillcolor="#FFFFFF", color="#16A34A", fontcolor="#0F172A"];
+        tool_sys    [label="system_info\n(Runtime diagnostics & uptime)\n[tools:read]", fillcolor="#FFFFFF", color="#16A34A", fontcolor="#0F172A"];
+        tool_admin  [label="admin_purge_cache\n(Privileged cache flush)\n🔒 RequireScope('admin:access')", fillcolor="#FEF3C7", color="#D97706", fontcolor="#92400E"];
     }
 
     // OAuth Discovery & AS
@@ -111,6 +112,7 @@ digraph MCPArchitectureLight {
     auth_middleware -> tool_echo;
     auth_middleware -> tool_dict;
     auth_middleware -> tool_sys;
+    auth_middleware -> tool_admin [color="#D97706", label="Gated"];
 
     client_opencode -> oauth_pkce [xlabel="PKCE Auth  ", color="#D97706", style="dashed"];
     oauth_pkce -> auth_store      [xlabel="Store Code  ", color="#D97706"];
