@@ -92,6 +92,13 @@ Run the test suite:
 go test -v ./...
 ```
 
+### 7. Package as an Agent Plugin (v1.0.0)
+Once the Go MCP server is operational, package it as an **[Agent Plugin](https://agent-plugins.org)**:
+- Generate `plugin.json` at root targeting `$schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"`.
+- Generate `mcp.json` at root declaring remote Streamable HTTP or local stdio transports.
+- Bundle workflow skills in `skills/<skill-name>/SKILL.md` teaching AI agents how to orchestrate the MCP tools.
+- For multi-plugin authoring and automated validation, refer to the [agent-plugin-authoring toolchain](https://github.com/ghchinoy/agent-skills/tree/main/plugins/agent-plugin-authoring).
+
 ---
 
 ## References & Playbooks
