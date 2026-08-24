@@ -1,0 +1,118 @@
+digraph MCPArchitectureLight {
+    graph [
+        rankdir=TB,
+        nodesep=0.6,
+        ranksep=0.7,
+        bgcolor="#FFFFFF",
+        fontname="Helvetica,Arial,sans-serif",
+        fontsize=14,
+        fontcolor="#0F172A",
+        pad="0.4"
+    ];
+
+    node [
+        fontname="Helvetica,Arial,sans-serif",
+        fontsize=11,
+        shape=box,
+        style="rounded,filled",
+        margin="0.2,0.15",
+        penwidth=1.5
+    ];
+
+    edge [
+        fontname="Helvetica,Arial,sans-serif",
+        fontsize=10,
+        color="#059669",
+        fontcolor="#475569",
+        penwidth=1.5,
+        arrowsize=0.8
+    ];
+
+    // Clients Subgraph
+    subgraph cluster_clients {
+        label="AI Coding Assistants & Clients";
+        fontcolor="#475569";
+        fontsize=12;
+        style="rounded,dashed";
+        color="#CBD5E1";
+        bgcolor="#F8FAFC";
+
+        client_cursor   [label="Cursor IDE\n(SSE + Bearer Token)", fillcolor="#FFFFFF", color="#94A3B8", fontcolor="#0F172A"];
+        client_claude   [label="Claude Desktop\n(Remote SSE Config)", fillcolor="#FFFFFF", color="#94A3B8", fontcolor="#0F172A"];
+        client_opencode [label="OpenCode\n(Native OAuth 2.1 + CIMD)", fillcolor="#FFFFFF", color="#94A3B8", fontcolor="#0F172A"];
+        client_spark    [label="Gemini Spark\n(RFC 9728 + RFC 7591 DCR)", fillcolor="#FFFFFF", color="#94A3B8", fontcolor="#0F172A"];
+    }
+
+    // Ingress Multiplexer
+    subgraph cluster_multiplexer {
+        label="McpMultiplexerHandler (Ingress Routing)";
+        fontcolor="#065F46";
+        fontsize=12;
+        style="rounded";
+        color="#059669";
+        bgcolor="#ECFDF5";
+
+        mux_router     [label="Header / Method Sniffer\n(routes by Mcp-Session-Id, method, & X-Mcp-Force-Sse)", fillcolor="#D1FAE5", color="#059669", fontcolor="#065F46", shape=component];
+        streamable_h   [label="Streamable HTTP Handler\n(Stateless: true, atomic POSTs)", fillcolor="#FFFFFF", color="#059669", fontcolor="#0F172A"];
+        sse_h          [label="Legacy SSE Handler\n(GET /sse stream + query sessionId)", fillcolor="#FFFFFF", color="#94A3B8", fontcolor="#475569"];
+    }
+
+    // Auth Middleware
+    auth_middleware [
+        label="Stateless OAuth Ingress Middleware\n(Local HMAC-SHA256 Signature Check & Scopes Gate)\n<1ms local in-memory validation",
+        fillcolor="#FFFBEB",
+        color="#D97706",
+        fontcolor="#92400E",
+        penwidth=2
+    ];
+
+    // Tool Handlers
+    subgraph cluster_tools {
+        label="Registered MCP Tools (Dual-Emit)";
+        fontcolor="#166534";
+        fontsize=12;
+        style="rounded";
+        color="#16A34A";
+        bgcolor="#F0FDF4";
+
+        tool_echo   [label="echo\n(Text payload echo)", fillcolor="#FFFFFF", color="#16A34A", fontcolor="#0F172A"];
+        tool_dict   [label="dictionary_lookup\n(Vocabulary & grammar search)", fillcolor="#FFFFFF", color="#16A34A", fontcolor="#0F172A"];
+        tool_sys    [label="system_info\n(Runtime diagnostics & uptime)", fillcolor="#FFFFFF", color="#16A34A", fontcolor="#0F172A"];
+    }
+
+    // OAuth Discovery & AS
+    subgraph cluster_oauth {
+        label="OAuth 2.1 Authorization & Discovery Suite";
+        fontcolor="#92400E";
+        fontsize=12;
+        style="rounded,dashed";
+        color="#F59E0B";
+        bgcolor="#FFFBEB";
+
+        oauth_meta [label="RFC 8414 & RFC 9728\nMetadata Endpoints", fillcolor="#FFFFFF", color="#D97706", fontcolor="#0F172A"];
+        oauth_dcr  [label="RFC 7591 DCR\n(/api/oauth/register)", fillcolor="#FFFFFF", color="#D97706", fontcolor="#0F172A"];
+        oauth_pkce [label="RFC 7636 PKCE S256\n(/authorize & /api/oauth/token)", fillcolor="#FFFFFF", color="#D97706", fontcolor="#0F172A"];
+        auth_store [label="Ephemeral Auth Store\n(In-Memory / Firestore TTL / Redis)", fillcolor="#FEF3C7", color="#D97706", fontcolor="#92400E", shape=cylinder];
+    }
+
+    // Connections
+    client_cursor   -> mux_router [xlabel="SSE / HTTP  "];
+    client_claude   -> mux_router [xlabel="GET /sse  "];
+    client_opencode -> mux_router [xlabel="Streamable HTTP  "];
+    client_spark    -> oauth_dcr  [xlabel="Auto-Register  ", color="#D97706", style="dashed"];
+    client_spark    -> mux_router [xlabel="Tool Calls  "];
+
+    mux_router -> streamable_h [xlabel="POST / No-SessionID  "];
+    mux_router -> sse_h        [xlabel="GET stream / ?sessionId  "];
+
+    streamable_h -> auth_middleware;
+    sse_h        -> auth_middleware;
+
+    auth_middleware -> tool_echo;
+    auth_middleware -> tool_dict;
+    auth_middleware -> tool_sys;
+
+    client_opencode -> oauth_pkce [xlabel="PKCE Auth  ", color="#D97706", style="dashed"];
+    oauth_pkce -> auth_store      [xlabel="Store Code  ", color="#D97706"];
+    oauth_dcr  -> auth_store      [xlabel="Register Client  ", color="#D97706"];
+}

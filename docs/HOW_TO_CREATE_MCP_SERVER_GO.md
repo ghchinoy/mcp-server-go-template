@@ -1,6 +1,7 @@
 # 🚀 How to Create a Production-Ready, Secure MCP Server in Go
 
 ![Production Go MCP Server](images/mcp_server_go_header.webp)
+The [Go Gopher is designed by Renee French](https://go.dev/wiki/Gopher) and licened [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.en).
 
 This guide walks through building, securing, and deploying a high-performance **Model Context Protocol (MCP)** server using Go and the official `github.com/modelcontextprotocol/go-sdk` v1.7.0.
 
@@ -23,14 +24,14 @@ Most MCP tutorials show you how to expose a basic tool over `stdio` or on an una
 
 This guide implements a battle-tested architecture solving all three problems:
 
-* **Pillar 1: Dual-Transport Multiplexing:** A single HTTP endpoint handles both legacy Server-Sent Events (SSE) streams and modern Streamable HTTP requests, serving Cursor, Claude Desktop, OpenCode, and Gemini Spark concurrently.
+* **Pillar 1: Dual-Transport Multiplexing:** A single HTTP endpoint handles both legacy Server-Sent Events (SSE) streams and modern Streamable HTTP requests, serving Cursor, Claude Desktop, OpenCode, Gemini Spark, Antigravity Desktop, and the `agy` CLI concurrently.
 * **Pillar 2: Stateless Serverless Resilience:** Configuring `Stateless: true` in `StreamableHTTPOptions` ensures every POST request is self-contained. Cold starts, instance recycling, and client reconnects never drop tool executions.
 * **Pillar 3: Zero-Trust Dynamic Identity:** Dynamic client onboarding via OAuth 2.1 (RFC 7591 DCR and Client ID Metadata Documents) combined with an SSRF-safe connection dialer.
 * **Pillar 4: Sub-Millisecond In-Memory Execution:** Ephemeral authorization codes use Firestore/Redis with native TTL during handshakes, while active tool queries validate stateless signed HMAC-SHA256 JWTs locally in memory without hitting the database.
 
 ### Ingress Architecture Overview
 
-![Go MCP Server Ingress Architecture](images/architecture.webp)
+![Go MCP Server Ingress Architecture](images/architecture-light.webp)
 
 ```text
 Client (Cursor / OpenCode / Claude / Spark)

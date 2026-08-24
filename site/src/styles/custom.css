@@ -17,3 +17,18 @@
   --sl-color-accent: #059669;
   --sl-color-accent-high: #064e3b;
 }
+
+/* Theme-aware diagram switching */
+.dark-only {
+  display: block;
+}
+.light-only {
+  display: none;
+}
+
+:root[data-theme='light'] .dark-only {
+  display: none !important;
+}
+:root[data-theme='light'] .light-only {
+  display: block !important;
+}

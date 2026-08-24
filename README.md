@@ -2,7 +2,7 @@
 
 A production-grade, dual-transport, zero-trust **Model Context Protocol (MCP)** server starter template in Go, powered by the official `github.com/modelcontextprotocol/go-sdk` v1.7.0.
 
-Designed for production deployments on serverless platforms (Google Cloud Run, AWS ECS, Fly.io, Kubernetes), this template provides out-of-the-box support for Cursor, Claude Desktop, OpenCode, and Gemini Spark.
+Designed for production deployments on serverless platforms (Google Cloud Run, AWS ECS, Fly.io, Kubernetes), this template provides out-of-the-box support for Cursor, Claude Desktop, OpenCode, Gemini Spark, Antigravity Desktop, and the `agy` CLI.
 
 ---
 
@@ -107,6 +107,18 @@ Add to `opencode.json`:
 
 ### 4. Gemini Spark
 * Enter `https://your-domain.com` in **Connected Apps**. Spark resolves RFC 9728 metadata and auto-registers via RFC 7591 DCR automatically.
+
+### 5. Antigravity Desktop (AGY 2.0)
+* **Settings &rarr; MCP Servers &rarr; Add Server**
+* **URL:** `https://your-domain.com/sse`
+* **Transport:** Streamable HTTP or SSE (Multiplexed)
+* **Auth:** OAuth 2.1 or Bearer JWT token
+
+### 6. Antigravity CLI (`agy`)
+Run agentic tool calls directly from the command line:
+```bash
+agy run "Search the dictionary for 'wisdom'" --mcp-endpoint https://your-domain.com/sse
+```
 
 ---
 

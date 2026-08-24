@@ -8,7 +8,7 @@ hero:
     file: ../../../public/images/mcp_server_go_header.webp
   actions:
     - text: Get Started
-      link: /guides/getting-started/
+      link: /mcp-server-go-template/guides/getting-started/
       icon: right-arrow
       variant: primary
     - text: View on GitHub
@@ -28,7 +28,8 @@ hero:
 
 ## 📐 Ingress & Security Architecture
 
-![Go MCP Server Ingress Architecture](/images/architecture.webp)
+<img class="dark-only" src="/mcp-server-go-template/images/architecture.webp" alt="Go MCP Server Ingress Architecture (Dark Theme)" />
+<img class="light-only" src="/mcp-server-go-template/images/architecture-light.webp" alt="Go MCP Server Ingress Architecture (Light Theme)" />
 
 ---
 
@@ -38,3 +39,5 @@ hero:
 * **Claude Desktop:** Remote MCP configuration with auto-reconnect.
 * **OpenCode:** Native OAuth 2.1 + CIMD dynamic login flow.
 * **Gemini Spark:** Auto-registers via RFC 9728 and RFC 7591 DCR seamlessly.
+* **Antigravity Desktop (AGY 2.0):** Native desktop MCP client with stream multiplexing.
+* **Antigravity CLI (`agy`):** CLI tool execution over stateless Streamable HTTP.

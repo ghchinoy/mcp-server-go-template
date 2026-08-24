@@ -5,7 +5,8 @@ description: Technical design and request pipeline specifications.
 
 ## Visual Request Pipeline
 
-![Go MCP Server Ingress Architecture](/images/architecture.webp)
+<img class="dark-only" src="/mcp-server-go-template/images/architecture.webp" alt="Go MCP Server Ingress Architecture (Dark Theme)" />
+<img class="light-only" src="/mcp-server-go-template/images/architecture-light.webp" alt="Go MCP Server Ingress Architecture (Light Theme)" />
 
 ---
 
