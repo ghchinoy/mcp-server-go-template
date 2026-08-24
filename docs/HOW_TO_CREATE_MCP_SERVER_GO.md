@@ -1,5 +1,7 @@
 # 🚀 How to Create a Production-Ready, Secure MCP Server in Go
 
+![Production Go MCP Server](images/mcp_server_go_header.webp)
+
 This guide walks through building, securing, and deploying a high-performance **Model Context Protocol (MCP)** server using Go and the official `github.com/modelcontextprotocol/go-sdk` v1.7.0.
 
 Go is an exceptional language for production MCP servers:
@@ -9,9 +11,9 @@ Go is an exceptional language for production MCP servers:
 
 ---
 
-## 🎯 The Production Challenge: Beyond Localhost Toys
+## 🎯 The Production Challenge: Beyond Localhost
 
-Most MCP tutorials show you how to expose a toy tool over `stdio` or on an unauthenticated localhost port. That works for local experimentation, but deploying an MCP server to production environments (such as Google Cloud Run, AWS ECS, or Kubernetes) surfaces three immediate failure modes:
+Most MCP tutorials show you how to expose a basic tool over `stdio` or on an unauthenticated localhost port. That works for local experimentation and personal use, but deploying an MCP server to production environments (such as Google Cloud Run, AWS ECS, or Kubernetes) surfaces three immediate challenges:
 
 1. **The Serverless Cold-Start Problem:** Traditional MCP servers rely on stateful, long-lived Server-Sent Events (SSE) streams. In serverless scale-from-zero setups, autoscaling and container recycling cause `404 session not found` errors and disconnect active LLM sessions.
 2. **The Open-Ingress Security Problem:** Tool handlers execute real business logic, query production databases, and consume upstream APIs. Exposing them without Zero-Trust authentication invites unauthorized consumption, prompt injection replay attacks, and Server-Side Request Forgery (SSRF) sweeps.
@@ -27,6 +29,8 @@ This guide implements a battle-tested architecture solving all three problems:
 * **Pillar 4: Sub-Millisecond In-Memory Execution:** Ephemeral authorization codes use Firestore/Redis with native TTL during handshakes, while active tool queries validate stateless signed HMAC-SHA256 JWTs locally in memory without hitting the database.
 
 ### Ingress Architecture Overview
+
+![Go MCP Server Ingress Architecture](images/architecture.webp)
 
 ```text
 Client (Cursor / OpenCode / Claude / Spark)
@@ -344,4 +348,3 @@ To build or customize your MCP server interactively without manual boilerplate d
 > *"Let's start building a production-grade MCP server using the Go template."*
 
 The bundled **`mcp-go-scaffolder`** skill (`skills/mcp-go-scaffolder/SKILL.md`) will guide the assistant to gather requirements, write typed argument schemas with `jsonschema` tags, implement dual-emit handlers, configure transport multiplexing, and write integration tests.
-

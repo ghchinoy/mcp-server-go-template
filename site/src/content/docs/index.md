@@ -4,6 +4,8 @@ description: A production-ready, dual-transport, zero-trust Model Context Protoc
 template: splash
 hero:
   tagline: Production-ready, dual-transport, zero-trust Model Context Protocol server starter template in Go.
+  image:
+    file: ../../../public/images/mcp_server_go_header.webp
   actions:
     - text: Get Started
       link: /guides/getting-started/
@@ -21,6 +23,12 @@ hero:
 * **Stateless Serverless Mode:** `Stateless: true` in `StreamableHTTPOptions` ensures requests survive Cloud Run cold starts and container recycling without `404 session not found` errors.
 * **Zero-Trust OAuth 2.1:** Supports **RFC 7591 Dynamic Client Registration (DCR)**, Client ID Metadata Documents (CIMD), and PKCE S256 with an SSRF-safe connection dialer.
 * **Sub-Millisecond Execution:** Ephemeral auth codes use TTL stores during handshakes, while active tool queries validate stateless signed HMAC-SHA256 JWTs locally in memory.
+
+---
+
+## 📐 Ingress & Security Architecture
+
+![Go MCP Server Ingress Architecture](/images/architecture.webp)
 
 ---
 

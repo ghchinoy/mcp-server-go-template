@@ -6,6 +6,8 @@ This document outlines the technical design of `mcp-server-go-template`, coverin
 
 ## 1. Request Lifecycle Overview
 
+![Go MCP Server Ingress Architecture](images/architecture.webp)
+
 ```text
 Incoming Client Request (Cursor / OpenCode / Claude / Spark)
                           │

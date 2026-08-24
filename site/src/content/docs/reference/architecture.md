@@ -3,7 +3,13 @@ title: Architecture Reference
 description: Technical design and request pipeline specifications.
 ---
 
-## Request Pipeline
+## Visual Request Pipeline
+
+![Go MCP Server Ingress Architecture](/images/architecture.webp)
+
+---
+
+## Ingress ASCII Flow
 
 ```text
 Client (Cursor / OpenCode / Claude / Spark)
@@ -27,6 +33,8 @@ Client (Cursor / OpenCode / Claude / Spark)
 │         (echo, dictionary_lookup, system_info)              │
 └─────────────────────────────────────────────────────────────┘
 ```
+
+---
 
 ## Transport Comparison
 
