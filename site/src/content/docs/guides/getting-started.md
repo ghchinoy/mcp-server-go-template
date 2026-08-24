@@ -42,3 +42,13 @@ make test
 ```
 
 All client-server integration tests run using Go's standard `httptest.NewServer` and `mcp.NewClient`.
+
+---
+
+## 5. Build Interactively with the Agent Skill
+
+To customize tools and integrations without writing boilerplate by hand, open your AI coding assistant (Cursor, OpenCode, Claude Code, Gemini CLI) in this repository and prompt:
+
+> *"Let's start building a production-grade MCP server using the Go template."*
+
+The assistant will use the bundled **`mcp-go-scaffolder`** skill to guide you through defining typed argument structs, implementing dual-emit handlers, configuring stateless transport multiplexing, and generating integration tests.

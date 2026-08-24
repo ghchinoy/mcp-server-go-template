@@ -121,6 +121,30 @@ make deploy-cloudrun
 
 ---
 
+## 🤖 Interactive Building with the Agent Skill
+
+If you use an AI coding assistant (Cursor, OpenCode, Claude Code, Gemini CLI), you can build and customize your MCP server interactively using the bundled **`mcp-go-scaffolder`** skill (`skills/mcp-go-scaffolder/SKILL.md`).
+
+### How to Start:
+Open your AI assistant in this repository and prompt:
+
+> *"Let's start building a production-grade MCP server using the Go template."*
+
+Or with a specific objective:
+
+> *"Scaffold a new MCP tool for querying PostgreSQL with OAuth 2.1 authentication."*
+
+### What the Assistant Does:
+1. Gathers your custom tool names, parameters, and database or API integrations.
+2. Generates typed Go argument structs with `jsonschema` annotations.
+3. Implements dual-emit handlers (human-readable Markdown and typed JSON structures).
+4. Wires stateless Streamable HTTP and SSE transport multiplexing.
+5. Writes integration tests in `main_test.go` and executes `go test` to self-verify.
+
+For advanced multi-plugin packaging and marketplace indexing, refer to the [`agent-plugin-authoring` toolchain](https://github.com/ghchinoy/agent-skills/tree/main/plugins/agent-plugin-authoring).
+
+---
+
 ## 🧠 Bundled Agent Skill
 
 This repository includes an Agent Skill conforming to [agentskills.io](https://agentskills.io):

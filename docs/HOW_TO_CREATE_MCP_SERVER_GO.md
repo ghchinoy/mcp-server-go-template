@@ -63,6 +63,7 @@ Client (Cursor / OpenCode / Claude / Spark)
 7. [Deploying to Google Cloud Run (Serverless Best Practices)](#7-deploying-to-google-cloud-run-serverless-best-practices)
 8. [Securing with OAuth 2.1 & Client ID Metadata Documents (CIMD)](#8-securing-with-oauth-21--client-id-metadata-documents-cimd)
 9. [Packaging as an Agent Plugin (v1.0.0)](#9-packaging-as-an-agent-plugin-v100)
+10. [Interactive Development with the Agent Skill](#10-interactive-development-with-the-agent-skill)
 
 ---
 
@@ -333,3 +334,14 @@ Once your Go MCP server is operational, package it as a standard **[Agent Plugin
    ```
 3. **Bundle Agent Skills in `skills/`:**
    Add `skills/<skill-name>/SKILL.md` documents providing instructions to AI agents on when and how to call your MCP tools. For multi-plugin authoring and linting, refer to the [skills-to-plugins toolchain](https://github.com/ghchinoy/agent-skills/tree/main/plugins/agent-plugin-authoring).
+
+---
+
+## 10. Interactive Development with the Agent Skill
+
+To build or customize your MCP server interactively without manual boilerplate drafting, open your AI coding assistant (Cursor, OpenCode, Claude Code, Gemini CLI) in this repository and prompt:
+
+> *"Let's start building a production-grade MCP server using the Go template."*
+
+The bundled **`mcp-go-scaffolder`** skill (`skills/mcp-go-scaffolder/SKILL.md`) will guide the assistant to gather requirements, write typed argument schemas with `jsonschema` tags, implement dual-emit handlers, configure transport multiplexing, and write integration tests.
+

@@ -9,10 +9,22 @@ This repository packages a standardized Agent Skill conforming to [agentskills.i
 
 ## Using the Skill in AI Assistants
 
-When loaded into an AI coding assistant (Cursor, OpenCode, Claude Code, Gemini CLI), the skill provides autonomous step-by-step guidance to:
+When loaded into an AI coding assistant (Cursor, OpenCode, Claude Code, Gemini CLI), the skill provides autonomous step-by-step guidance.
 
-1. **Elicit Tool Specifications:** Ask questions regarding custom domain tools and parameters.
-2. **Scaffold Type-Safe Structs:** Generate `jsonschema` struct tags.
-3. **Add Dual-Emit Handlers:** Implement both Markdown and typed JSON outputs.
-4. **Wire Ingress Multiplexing:** Configure Streamable HTTP and SSE routing.
-5. **Run Self-Verification:** Write integration tests in `main_test.go` and verify with `go test`.
+### Quickstart Prompt
+Open your coding assistant in this repository and prompt:
+
+> *"Let's start building a production-grade MCP server using the Go template."*
+
+Or with a specific domain goal:
+
+> *"Scaffold a new MCP tool for querying SQLite with dual-emit outputs and integration tests."*
+
+### Autonomous Workflow
+1. **Elicits Tool Specifications:** Gathers custom domain tools, parameters, and database integrations.
+2. **Scaffolds Type-Safe Structs:** Generates `jsonschema` struct tags.
+3. **Adds Dual-Emit Handlers:** Implements both Markdown and typed JSON outputs.
+4. **Wires Ingress Multiplexing:** Configures stateless Streamable HTTP and SSE routing.
+5. **Runs Self-Verification:** Writes integration tests in `main_test.go` and executes `go test`.
+
+For advanced multi-plugin authoring and marketplace management, refer to the [agent-plugin-authoring toolchain](https://github.com/ghchinoy/agent-skills/tree/main/plugins/agent-plugin-authoring).
