@@ -17,11 +17,12 @@ hero:
       variant: secondary
 ---
 
-## 🌟 The Four Production Pillars
+## 🌟 The Five Production Pillars
 
 * **Dual-Transport Ingress:** A single HTTP multiplexer endpoint (`/sse` and `/`) serves both modern **Streamable HTTP** and legacy **Server-Sent Events (SSE)**.
 * **Stateless Serverless Mode:** `Stateless: true` in `StreamableHTTPOptions` ensures requests survive Cloud Run cold starts and container recycling without `404 session not found` errors.
 * **Zero-Trust OAuth 2.1:** Supports **RFC 7591 Dynamic Client Registration (DCR)**, Client ID Metadata Documents (CIMD), and PKCE S256 with an SSRF-safe connection dialer.
+* **Granular Access-Scoped Tools:** Tools declare specific required scopes (`tools:read`, `admin:access`). Generic type-safe decorators enforce authorization boundaries per tool before execution.
 * **Sub-Millisecond Execution:** Ephemeral auth codes use TTL stores during handshakes, while active tool queries validate stateless signed HMAC-SHA256 JWTs locally in memory.
 
 ---

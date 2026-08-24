@@ -183,6 +183,89 @@ func TestAuth_RequireBearerAndPKCE(t *testing.T) {
 	}
 }
 
+func TestAuth_GranularScopeGating(t *testing.T) {
+	authServer := NewAuthServer("test-server")
+	mcpServer := NewMCPServer()
+	multiplexer := NewMcpMultiplexerHandler(func(r *http.Request) *mcp.Server {
+		return mcpServer
+	})
+
+	securedHandler := authServer.RequireBearer(multiplexer)
+	ts := httptest.NewServer(securedHandler)
+	defer ts.Close()
+
+	ctx := context.Background()
+
+	// 1. Caller with read-only scopes (missing 'admin:access')
+	readOnlyToken, err := authServer.GenerateAccessToken("user@example.com", []string{"tools:read"}, time.Hour)
+	if err != nil {
+		t.Fatalf("Failed to generate read-only token: %v", err)
+	}
+
+	readTransport := &mcp.SSEClientTransport{
+		Endpoint: ts.URL + "/sse",
+		HTTPClient: &http.Client{
+			Transport: &bearerRoundTripper{token: readOnlyToken},
+		},
+	}
+	readClient := mcp.NewClient(&mcp.Implementation{Name: "read-client", Version: "1.0.0"}, nil)
+	readSession, err := readClient.Connect(ctx, readTransport, nil)
+	if err != nil {
+		t.Fatalf("Failed to connect read client: %v", err)
+	}
+	defer readSession.Close()
+
+	// Attempting privileged tool call must return IsError = true (Permission Denied)
+	deniedRes, err := readSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "admin_purge_cache",
+		Arguments: map[string]any{"partition": "all"},
+	})
+	if err != nil {
+		t.Fatalf("Unexpected protocol error on denied tool call: %v", err)
+	}
+	if !deniedRes.IsError {
+		t.Errorf("Expected IsError=true for unprivileged tool call, got false")
+	}
+	errText := deniedRes.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(errText, "Permission Denied") {
+		t.Errorf("Expected 'Permission Denied' in error text, got: %s", errText)
+	}
+
+	// 2. Caller with 'admin:access' scope
+	adminToken, err := authServer.GenerateAccessToken("admin@example.com", []string{"tools:read", "admin:access"}, time.Hour)
+	if err != nil {
+		t.Fatalf("Failed to generate admin token: %v", err)
+	}
+
+	adminTransport := &mcp.SSEClientTransport{
+		Endpoint: ts.URL + "/sse",
+		HTTPClient: &http.Client{
+			Transport: &bearerRoundTripper{token: adminToken},
+		},
+	}
+	adminClient := mcp.NewClient(&mcp.Implementation{Name: "admin-client", Version: "1.0.0"}, nil)
+	adminSession, err := adminClient.Connect(ctx, adminTransport, nil)
+	if err != nil {
+		t.Fatalf("Failed to connect admin client: %v", err)
+	}
+	defer adminSession.Close()
+
+	adminRes, err := adminSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "admin_purge_cache",
+		Arguments: map[string]any{"partition": "sessions"},
+	})
+	if err != nil {
+		t.Fatalf("Privileged tool call failed: %v", err)
+	}
+	if adminRes.IsError {
+		t.Errorf("Expected IsError=false for authorized admin call, got true")
+	}
+	adminText := adminRes.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(adminText, "successfully flushed partition") {
+		t.Errorf("Expected success message, got: %s", adminText)
+	}
+}
+
 type bearerRoundTripper struct {
 	token string
 	base  http.RoundTripper

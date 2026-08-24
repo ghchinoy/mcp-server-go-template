@@ -51,6 +51,14 @@ func NewMCPServer() *mcp.Server {
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, systemInfoHandler)
 
+	// Tool 4: Admin Purge Cache (Granular Scope Gated via RequireScope)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "admin_purge_cache",
+		Title:       "Purge System Cache",
+		Description: "Flushes runtime cache partitions (requires 'admin:access' scope).",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false},
+	}, RequireScope("admin:access", adminPurgeCacheHandler))
+
 	// ── 2. Register Prompts ─────────────────────────────────────────────────
 
 	server.AddPrompt(&mcp.Prompt{
@@ -257,4 +265,35 @@ func systemInfoHandler(ctx context.Context, req *mcp.CallToolRequest, _ struct{}
 			&mcp.TextContent{Text: text},
 		},
 	}, info, nil
+}
+
+type AdminPurgeCacheArgs struct {
+	Partition string `json:"partition,omitempty" jsonschema:"Optional cache partition to purge (e.g. 'lexicon', 'sessions', or 'all')"`
+}
+
+type AdminPurgeCacheResult struct {
+	Partition string `json:"partition"`
+	Status    string `json:"status"`
+	PurgedAt  string `json:"purged_at"`
+}
+
+func adminPurgeCacheHandler(ctx context.Context, req *mcp.CallToolRequest, args AdminPurgeCacheArgs) (*mcp.CallToolResult, *AdminPurgeCacheResult, error) {
+	partition := strings.TrimSpace(args.Partition)
+	if partition == "" {
+		partition = "all"
+	}
+
+	result := &AdminPurgeCacheResult{
+		Partition: partition,
+		Status:    "success",
+		PurgedAt:  time.Now().UTC().Format(time.RFC3339),
+	}
+
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{
+			&mcp.TextContent{
+				Text: fmt.Sprintf("Admin Cache Purge: successfully flushed partition %q at %s.", result.Partition, result.PurgedAt),
+			},
+		},
+	}, result, nil
 }

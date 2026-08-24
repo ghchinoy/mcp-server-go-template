@@ -1,7 +1,7 @@
 # 🚀 How to Create a Production-Ready, Secure MCP Server in Go
 
 ![Production Go MCP Server](images/mcp_server_go_header.webp)
-The [Go Gopher is designed by Renee French](https://go.dev/wiki/Gopher) and licened [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.en).
+The [Go Gopher is designed by Renee French](https://go.dev/wiki/Gopher) and licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.en).
 
 This guide walks through building, securing, and deploying a high-performance **Model Context Protocol (MCP)** server using Go and the official `github.com/modelcontextprotocol/go-sdk` v1.7.0.
 
@@ -20,14 +20,15 @@ Most MCP tutorials show you how to expose a basic tool over `stdio` or on an una
 2. **The Open-Ingress Security Problem:** Tool handlers execute real business logic, query production databases, and consume upstream APIs. Exposing them without Zero-Trust authentication invites unauthorized consumption, prompt injection replay attacks, and Server-Side Request Forgery (SSRF) sweeps.
 3. **The Database Latency Bottleneck:** Naive authorization models query a central database on every tool call, degrading sub-millisecond response expectations.
 
-### The Four Production Pillars
+### The Five Production Pillars
 
 This guide implements a battle-tested architecture solving all three problems:
 
 * **Pillar 1: Dual-Transport Multiplexing:** A single HTTP endpoint handles both legacy Server-Sent Events (SSE) streams and modern Streamable HTTP requests, serving Cursor, Claude Desktop, OpenCode, Gemini Spark, Antigravity Desktop, and the `agy` CLI concurrently.
 * **Pillar 2: Stateless Serverless Resilience:** Configuring `Stateless: true` in `StreamableHTTPOptions` ensures every POST request is self-contained. Cold starts, instance recycling, and client reconnects never drop tool executions.
 * **Pillar 3: Zero-Trust Dynamic Identity:** Dynamic client onboarding via OAuth 2.1 (RFC 7591 DCR and Client ID Metadata Documents) combined with an SSRF-safe connection dialer.
-* **Pillar 4: Sub-Millisecond In-Memory Execution:** Ephemeral authorization codes use Firestore/Redis with native TTL during handshakes, while active tool queries validate stateless signed HMAC-SHA256 JWTs locally in memory without hitting the database.
+* **Pillar 4: Granular Access-Scoped Tools (Least Privilege):** Tools declare specific required scopes (`tools:read`, `tools:write`, `admin:access`). Generic type-safe decorators enforce authorization boundaries per tool before executing business logic.
+* **Pillar 5: Sub-Millisecond In-Memory Execution:** Ephemeral authorization codes use Firestore/Redis with native TTL during handshakes, while active tool queries validate stateless signed HMAC-SHA256 JWTs locally in memory without hitting the database.
 
 ### Ingress Architecture Overview
 
@@ -67,8 +68,9 @@ Client (Cursor / OpenCode / Claude / Spark)
 6. [Testing Locally (Command Line & Integration Tests)](#6-testing-locally-command-line--integration-tests)
 7. [Deploying to Google Cloud Run (Serverless Best Practices)](#7-deploying-to-google-cloud-run-serverless-best-practices)
 8. [Securing with OAuth 2.1 & Client ID Metadata Documents (CIMD)](#8-securing-with-oauth-21--client-id-metadata-documents-cimd)
-9. [Packaging as an Agent Plugin (v1.0.0)](#9-packaging-as-an-agent-plugin-v100)
-10. [Interactive Development with the Agent Skill](#10-interactive-development-with-the-agent-skill)
+9. [Granular Per-Tool Scopes & Access Control (Least Privilege)](#9-granular-per-tool-scopes--access-control-least-privilege)
+10. [Packaging as an Agent Plugin (v1.0.0)](#10-packaging-as-an-agent-plugin-v100)
+11. [Interactive Development with the Agent Skill](#11-interactive-development-with-the-agent-skill)
 
 ---
 
@@ -305,6 +307,12 @@ func (a *AuthServer) RequireBearer(next http.Handler) http.Handler {
 			http.Error(w, "Unauthorized: invalid or expired token", http.StatusUnauthorized)
 			return
 		}
+
+		// Stash claims in request context for per-tool downstream checks
+		if claims, ok := token.Claims.(jwt.MapClaims); ok {
+			r = r.WithContext(ContextWithClaims(r.Context(), claims))
+		}
+
 		next.ServeHTTP(w, r)
 	})
 }
@@ -312,7 +320,72 @@ func (a *AuthServer) RequireBearer(next http.Handler) http.Handler {
 
 ---
 
-## 9. Packaging as an Agent Plugin (v1.0.0)
+## 9. Granular Per-Tool Scopes & Access Control (Least Privilege)
+
+Gating an entire endpoint (`/sse`) with a single scope assumes all tools share identical risk levels. In production, an MCP server often aggregates read-only lookups, mutating updates, and administrative operations:
+
+| Tool | Action | Risk Level | Required Scope |
+| :--- | :--- | :--- | :--- |
+| `dictionary_lookup` | Read-only search | Low / Zero-risk | `tools:read` |
+| `update_record` | Mutates data | Moderate risk | `tools:write` |
+| `admin_purge_cache` | Flushes system state | High risk / Privileged | `admin:access` |
+
+Because all tools are dispatched over the **same multiplexed connection**, gating `/sse` at the HTTP route level cannot prevent a client with `tools:read` from calling `admin_purge_cache`.
+
+### Type-Safe Generic Tool Decorators (`RequireScope`)
+
+Using Go generics, wrap tool handlers with `RequireScope[In, Out any]` to enforce authorization boundaries without cluttering handler logic:
+
+```go
+func RequireScope[In, Out any](
+	requiredScope string,
+	handler func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, Out, error),
+) func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, Out, error) {
+	return func(ctx context.Context, req *mcp.CallToolRequest, args In) (*mcp.CallToolResult, Out, error) {
+		claims, ok := ClaimsFromContext(ctx)
+		if !ok || !HasScope(claims, requiredScope) {
+			var zeroOut Out
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{
+					&mcp.TextContent{
+						Text: fmt.Sprintf(
+							"Permission Denied: Caller lacks required OAuth scope %q. "+
+								"Upgrade permissions at the authorization portal or request this scope from your administrator.",
+							requiredScope,
+						),
+					},
+				},
+				IsError: true,
+			}, zeroOut, nil
+		}
+		return handler(ctx, req, args)
+	}
+}
+```
+
+### Tool Registration in `mcp.go`
+
+```go
+// Baseline read-only tool (accessible to any authenticated client)
+mcp.AddTool(server, &mcp.Tool{
+	Name:        "dictionary_lookup",
+	Title:       "Dictionary Lookup",
+	Description: "Searches vocabulary terms.",
+	Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+}, dictionaryLookupHandler)
+
+// Privileged administrative tool (gated by 'admin:access')
+mcp.AddTool(server, &mcp.Tool{
+	Name:        "admin_purge_cache",
+	Title:       "Purge System Cache",
+	Description: "Flushes runtime cache partitions (requires 'admin:access' scope).",
+	Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false},
+}, RequireScope("admin:access", adminPurgeCacheHandler))
+```
+
+---
+
+## 10. Packaging as an Agent Plugin (v1.0.0)
 
 Once your Go MCP server is operational, package it as a standard **[Agent Plugin](https://agent-plugins.org)**:
 
@@ -342,7 +415,7 @@ Once your Go MCP server is operational, package it as a standard **[Agent Plugin
 
 ---
 
-## 10. Interactive Development with the Agent Skill
+## 11. Interactive Development with the Agent Skill
 
 To build or customize your MCP server interactively without manual boilerplate drafting, open your AI coding assistant (Cursor, OpenCode, Claude Code, Gemini CLI) in this repository and prompt:
 

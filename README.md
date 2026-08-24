@@ -6,12 +6,13 @@ Designed for production deployments on serverless platforms (Google Cloud Run, A
 
 ---
 
-## 🌟 The Four Production Pillars
+## 🌟 The Five Production Pillars
 
 1. **Dual-Transport Ingress (`multiplexer.go`):** A single HTTP endpoint handles both legacy Server-Sent Events (SSE) streams and modern Streamable HTTP requests.
 2. **Stateless Serverless Resilience:** Configuring `Stateless: true` in `StreamableHTTPOptions` ensures requests survive cold starts and instance replacement without `404 session not found` errors.
 3. **Zero-Trust OAuth 2.1 & SSRF Defense (`auth.go`):** Supports RFC 7591 Dynamic Client Registration (DCR), Client ID Metadata Documents (CIMD), and PKCE S256, protected by an SSRF-safe connection dialer.
-4. **Sub-Millisecond In-Memory Execution:** Active tool calls validate stateless signed HMAC-SHA256 JWTs locally in memory without database roundtrips.
+4. **Granular Access-Scoped Tools (`auth.go`):** Tools declare specific required scopes (`tools:read`, `admin:access`). Generic type-safe decorators (`RequireScope`) enforce authorization boundaries per tool before execution.
+5. **Sub-Millisecond In-Memory Execution:** Active tool calls validate stateless signed HMAC-SHA256 JWTs locally in memory without database roundtrips.
 
 ---
 
@@ -53,6 +54,7 @@ make test
 * **`echo`** (*Title:* "Echo Message"): Returns the input payload with character counts and UTC timestamps (dual-emit).
 * **`dictionary_lookup`** (*Title:* "Dictionary Lookup"): Searches vocabulary terms across definitions, parts of speech, and categories.
 * **`system_info`** (*Title:* "System Diagnostics"): Returns runtime OS, architecture, Go version, CPU count, and uptime.
+* **`admin_purge_cache`** (*Title:* "Purge System Cache"): Privileged tool demonstrating generic `RequireScope("admin:access", handler)` access control.
 
 ### Exposed Prompts
 * **`guided-lookup`**: Guided dictionary analysis workflow for AI assistants.

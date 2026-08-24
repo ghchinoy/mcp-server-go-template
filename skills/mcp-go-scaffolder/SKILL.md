@@ -11,14 +11,15 @@ metadata:
 
 Scaffolds and customizes high-performance, production-ready Go Model Context Protocol (MCP) servers conforming to Go SDK v1.7.0 and modern stateless transport standards.
 
-## The Four Production Pillars
+## The Five Production Pillars
 
-Every Go MCP server constructed by this skill must enforce four architectural pillars:
+Every Go MCP server constructed by this skill must enforce five architectural pillars:
 
 1. **Dual-Transport Ingress (`multiplexer.go`):** Routes requests over a single endpoint (`/sse` and root `/`), supporting both modern Streamable HTTP (`Stateless: true`) and legacy SSE streams for Cursor, Claude, OpenCode, Spark, Antigravity Desktop, and agy CLI.
 2. **Stateless Serverless Resilience:** Every tool execution over Streamable HTTP is self-contained. Cold starts and instance scaling on Cloud Run/AWS ECS never drop active sessions or return `404 session not found`.
 3. **Zero-Trust Identity & SSRF Defense (`auth.go`):** Dynamic client onboarding via OAuth 2.1 (RFC 7591 DCR / CIMD) and PKCE S256, protected by an SSRF-safe connection dialer blocking private and loopback IPs.
-4. **Sub-Millisecond In-Memory Execution:** Ephemeral authorization codes use datastores with TTL (e.g. Firestore) during handshakes, while active tool queries validate stateless signed HMAC-SHA256 JWTs locally in memory.
+4. **Granular Access-Scoped Tools (`auth.go`):** Tools declare specific required scopes (`tools:read`, `admin:access`). Generic type-safe decorators (`RequireScope`) enforce authorization boundaries per tool before executing business logic.
+5. **Sub-Millisecond In-Memory Execution:** Ephemeral authorization codes use datastores with TTL (e.g. Firestore) during handshakes, while active tool queries validate stateless signed HMAC-SHA256 JWTs locally in memory.
 
 ---
 

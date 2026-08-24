@@ -18,17 +18,45 @@
   --sl-color-accent-high: #064e3b;
 }
 
-/* Theme-aware diagram switching */
+/* Theme-aware diagram and image switching */
+.dark-only,
+.light-only {
+  width: 100%;
+  height: auto;
+  border-radius: 8px;
+}
+
 .dark-only {
   display: block;
 }
+
 .light-only {
   display: none;
 }
 
+/* Starlight manual theme toggle */
 :root[data-theme='light'] .dark-only {
   display: none !important;
 }
+
 :root[data-theme='light'] .light-only {
   display: block !important;
+}
+
+:root[data-theme='dark'] .dark-only {
+  display: block !important;
+}
+
+:root[data-theme='dark'] .light-only {
+  display: none !important;
+}
+
+/* System preference fallback when data-theme is auto/unset */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) .dark-only {
+    display: none !important;
+  }
+  :root:not([data-theme='dark']) .light-only {
+    display: block !important;
+  }
 }

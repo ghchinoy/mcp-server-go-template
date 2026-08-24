@@ -16,6 +16,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/uuid"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // AuthServer manages OAuth 2.1 metadata discovery, Dynamic Client Registration (DCR),
@@ -64,6 +65,91 @@ func NewAuthServer(serverName string) *AuthServer {
 	}
 }
 
+type contextKey string
+
+const claimsContextKey contextKey = "jwt_claims"
+
+// ContextWithClaims injects parsed JWT claims into a context.
+func ContextWithClaims(ctx context.Context, claims jwt.MapClaims) context.Context {
+	return context.WithValue(ctx, claimsContextKey, claims)
+}
+
+// ClaimsFromContext extracts JWT claims from context if present.
+func ClaimsFromContext(ctx context.Context) (jwt.MapClaims, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	claims, ok := ctx.Value(claimsContextKey).(jwt.MapClaims)
+	return claims, ok
+}
+
+// HasScope checks whether a claim map contains the required scope.
+// It supports both string arrays (e.g. ["tools:read", "admin:access"]) and
+// space-delimited string claims (e.g. "tools:read admin:access").
+func HasScope(claims jwt.MapClaims, requiredScope string) bool {
+	if claims == nil || requiredScope == "" {
+		return false
+	}
+
+	scopeClaim, exists := claims["scopes"]
+	if !exists {
+		scopeClaim = claims["scope"]
+	}
+	if scopeClaim == nil {
+		return false
+	}
+
+	switch v := scopeClaim.(type) {
+	case []interface{}:
+		for _, item := range v {
+			if s, ok := item.(string); ok && (s == requiredScope || s == "*") {
+				return true
+			}
+		}
+	case []string:
+		for _, s := range v {
+			if s == requiredScope || s == "*" {
+				return true
+			}
+		}
+	case string:
+		fields := strings.Fields(v)
+		for _, s := range fields {
+			if s == requiredScope || s == "*" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// RequireScope is a generic type-safe decorator that gates individual MCP tool handlers
+// behind a specific required OAuth scope (Principle of Least Privilege).
+func RequireScope[In, Out any](
+	requiredScope string,
+	handler func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, Out, error),
+) func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, Out, error) {
+	return func(ctx context.Context, req *mcp.CallToolRequest, args In) (*mcp.CallToolResult, Out, error) {
+		claims, ok := ClaimsFromContext(ctx)
+		if !ok || !HasScope(claims, requiredScope) {
+			var zeroOut Out
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{
+					&mcp.TextContent{
+						Text: fmt.Sprintf(
+							"Permission Denied: Caller lacks required OAuth scope %q. "+
+								"Upgrade permissions at the authorization portal or request this scope from your administrator.",
+							requiredScope,
+						),
+					},
+				},
+				IsError: true,
+			}, zeroOut, nil
+		}
+		return handler(ctx, req, args)
+	}
+}
+
 // ── Ingress Middleware: Stateless JWT Validation ────────────────────────────
 
 // RequireBearer gates downstream HTTP handlers behind a valid HMAC-SHA256 signed Bearer JWT.
@@ -95,6 +181,11 @@ func (a *AuthServer) RequireBearer(next http.Handler) http.Handler {
 		if err != nil || !token.Valid {
 			a.respondUnauthorized(w, r, "invalid_token", "Access token is invalid or expired")
 			return
+		}
+
+		// Stash validated claims into request context for per-tool downstream checks
+		if claims, ok := token.Claims.(jwt.MapClaims); ok {
+			r = r.WithContext(ContextWithClaims(r.Context(), claims))
 		}
 
 		next.ServeHTTP(w, r)
