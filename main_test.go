@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
@@ -24,7 +23,7 @@ func TestMCPServer_ToolExecution(t *testing.T) {
 	ts := httptest.NewServer(multiplexer)
 	defer ts.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	transport := &mcp.SSEClientTransport{Endpoint: ts.URL + "/sse"}
 	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
 
@@ -162,7 +161,7 @@ func TestAuth_RequireBearerAndPKCE(t *testing.T) {
 		t.Fatalf("Failed to generate token: %v", err)
 	}
 
-	ctx := context.Background()
+	ctx := t.Context()
 	transport := &mcp.SSEClientTransport{
 		Endpoint: ts.URL + "/sse",
 		HTTPClient: &http.Client{
@@ -194,7 +193,7 @@ func TestAuth_GranularScopeGating(t *testing.T) {
 	ts := httptest.NewServer(securedHandler)
 	defer ts.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// 1. Caller with read-only scopes (missing 'admin:access')
 	readOnlyToken, err := authServer.GenerateAccessToken("user@example.com", []string{"tools:read"}, time.Hour)

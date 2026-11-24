@@ -9,7 +9,7 @@ metadata:
 
 # MCP Go Scaffolder
 
-Scaffolds and customizes high-performance, production-ready Go Model Context Protocol (MCP) servers conforming to Go SDK v1.7.0 and modern stateless transport standards.
+Scaffolds and customizes high-performance, production-ready Go Model Context Protocol (MCP) servers conforming to Go SDK v1.8.0 and modern stateless transport standards.
 
 ## The Five Production Pillars
 

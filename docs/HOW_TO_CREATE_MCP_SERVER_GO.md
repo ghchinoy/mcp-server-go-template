@@ -3,7 +3,7 @@
 ![Production Go MCP Server](images/mcp_server_go_header.webp)
 The [Go Gopher is designed by Renee French](https://go.dev/wiki/Gopher) and licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.en).
 
-This guide walks through building, securing, and deploying a high-performance **Model Context Protocol (MCP)** server using Go and the official `github.com/modelcontextprotocol/go-sdk` v1.7.0.
+This guide walks through building, securing, and deploying a high-performance **Model Context Protocol (MCP)** server using Go and the official `github.com/modelcontextprotocol/go-sdk` v1.8.0.
 
 Go is an exceptional language for production MCP servers:
 * **Zero Runtime Dependencies:** Compiles into a single, self-contained static binary.
@@ -76,7 +76,7 @@ Client (Cursor / OpenCode / Claude / Spark)
 
 ## 1. Prerequisites & Project Setup
 
-Ensure you have **Go 1.25 or higher** installed.
+Ensure you have **Go 1.26 or higher** installed.
 
 Initialize a new Go module and add the official Model Context Protocol Go SDK:
 
@@ -85,7 +85,7 @@ mkdir my-mcp-server && cd my-mcp-server
 go mod init github.com/username/my-mcp-server
 
 # Install the official Go SDK
-go get github.com/modelcontextprotocol/go-sdk@v1.7.0
+go get github.com/modelcontextprotocol/go-sdk@v1.8.0
 go get github.com/golang-jwt/jwt/v4
 go get github.com/google/uuid
 ```

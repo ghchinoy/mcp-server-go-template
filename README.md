@@ -1,6 +1,6 @@
 # 🚀 MCP Server Go Template
 
-A production-grade, dual-transport, zero-trust **Model Context Protocol (MCP)** server starter template in Go, powered by the official `github.com/modelcontextprotocol/go-sdk` v1.7.0.
+A production-grade, dual-transport, zero-trust **Model Context Protocol (MCP)** server starter template in Go, powered by the official `github.com/modelcontextprotocol/go-sdk` v1.8.0.
 
 Designed for production deployments on serverless platforms (Google Cloud Run, AWS ECS, Fly.io, Kubernetes), this template provides out-of-the-box support for Cursor, Claude Desktop, OpenCode, Gemini Spark, Antigravity Desktop, and the `agy` CLI.
 
@@ -19,7 +19,7 @@ Designed for production deployments on serverless platforms (Google Cloud Run, A
 ## 🚀 Quickstart
 
 ### Prerequisites
-* **Go 1.25 or higher** installed.
+* **Go 1.26 or higher** installed.
 
 ### 1. Clone & Run Locally
 ```bash

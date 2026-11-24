@@ -123,7 +123,7 @@ func executeCLI() {
 			if err != nil {
 				log.Fatalf("Failed to generate token: %v", err)
 			}
-			fmt.Printf("Generated 24-hour Bearer Token for '%s':\n\n%s\n", args[0], token)
+			fmt.Printf("Generated 24-hour Bearer Token for %q:\n\n%s\n", args[0], token)
 		},
 	}
 

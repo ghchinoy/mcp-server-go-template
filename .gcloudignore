@@ -1,0 +1,16 @@
+.git/
+.gitignore
+.github/
+.serena/
+.beads/
+.dolt/
+.env
+.env.*
+bin/
+docs/
+site/
+skills/
+README.md
+AGENTS.md
+Makefile
+*.md

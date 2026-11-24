@@ -100,7 +100,7 @@ func HasScope(claims jwt.MapClaims, requiredScope string) bool {
 	}
 
 	switch v := scopeClaim.(type) {
-	case []interface{}:
+	case []any:
 		for _, item := range v {
 			if s, ok := item.(string); ok && (s == requiredScope || s == "*") {
 				return true
@@ -171,7 +171,7 @@ func (a *AuthServer) RequireBearer(next http.Handler) http.Handler {
 			return
 		}
 
-		token, err := jwt.Parse(tokenStr, func(token *jwt.Token) (interface{}, error) {
+		token, err := jwt.Parse(tokenStr, func(token *jwt.Token) (any, error) {
 			if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
 				return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 			}
@@ -210,9 +210,9 @@ func (a *AuthServer) respondUnauthorized(w http.ResponseWriter, r *http.Request,
 func (a *AuthServer) HandleProtectedResourceMetadata(w http.ResponseWriter, r *http.Request) {
 	baseURL := requestBaseURL(r)
 	meta := map[string]any{
-		"resource":               baseURL + "/sse",
-		"authorization_servers": []string{baseURL},
-		"scopes_supported":       []string{"tools:read", "tools:execute"},
+		"resource":                 baseURL + "/sse",
+		"authorization_servers":    []string{baseURL},
+		"scopes_supported":         []string{"tools:read", "tools:execute"},
 		"bearer_methods_supported": []string{"header", "query"},
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -228,11 +228,11 @@ func (a *AuthServer) HandleAuthServerMetadata(w http.ResponseWriter, r *http.Req
 		"authorization_endpoint":                baseURL + "/authorize",
 		"token_endpoint":                        baseURL + "/api/oauth/token",
 		"registration_endpoint":                 baseURL + "/api/oauth/register",
-		"response_types_supported":             []string{"code"},
-		"grant_types_supported":                []string{"authorization_code"},
-		"code_challenge_methods_supported":     []string{"S256"},
+		"response_types_supported":              []string{"code"},
+		"grant_types_supported":                 []string{"authorization_code"},
+		"code_challenge_methods_supported":      []string{"S256"},
 		"token_endpoint_auth_methods_supported": []string{"none"},
-		"scopes_supported":                     []string{"tools:read", "tools:execute"},
+		"scopes_supported":                      []string{"tools:read", "tools:execute"},
 		"client_id_metadata_document_supported": true,
 	}
 	w.Header().Set("Content-Type", "application/json")

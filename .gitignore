@@ -16,5 +16,11 @@ node_modules/
 dist/
 .astro/
 
+# Agent / Issue Tracker State
+.serena/
+.beads/
+.dolt/
+*.gate.lock*
+
 # OS
 .DS_Store

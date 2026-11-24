@@ -168,10 +168,10 @@ type DictionaryLookupArgs struct {
 }
 
 type DictionaryEntry struct {
-	Word       string   `json:"word"`
-	Definition string   `json:"definition"`
-	PartOfSpeech string `json:"part_of_speech"`
-	Tags       []string `json:"tags"`
+	Word         string   `json:"word"`
+	Definition   string   `json:"definition"`
+	PartOfSpeech string   `json:"part_of_speech"`
+	Tags         []string `json:"tags"`
 }
 
 type DictionaryLookupResult struct {

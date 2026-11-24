@@ -1,11 +1,9 @@
 {
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
   "mcpServers": {
     "go-template-local": {
-      "type": "remote",
-      "url": "http://localhost:8080/sse",
-      "headers": {
-        "Authorization": "Bearer ${MITHLOND_ACCESS_TOKEN}"
-      }
+      "type": "streamable-http",
+      "url": "http://localhost:8080/sse"
     }
   }
 }

@@ -5,7 +5,7 @@ description: Clone, build, run, and test your Go MCP server in minutes.
 
 ## Prerequisites
 
-* **Go 1.25 or higher** installed.
+* **Go 1.26 or higher** installed.
 * **Git** installed.
 
 ## 1. Clone the Template
