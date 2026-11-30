@@ -31,6 +31,7 @@ func main() {
 	}
 	if os.Getenv("DISABLE_AUTH") == "true" {
 		requireAuth = false
+		log.Println("⚠️  WARNING: Running with authentication DISABLED (DISABLE_AUTH=true). Do not expose to public ingress!")
 	}
 
 	// 1. Initialize MCP Server instance
@@ -61,12 +62,9 @@ func main() {
 	mux.HandleFunc("/api/oauth/token", authServer.HandleTokenExchange)
 
 	// MCP Ingress endpoint (/sse and exact root /)
-	var securedMCPHandler http.Handler = mcpMultiplexer
+	securedMCPHandler := logMCPMethod(mcpMultiplexer)
 	if requireAuth {
-		securedMCPHandler = authServer.RequireBearer(logMCPMethod(mcpMultiplexer))
-	} else {
-		securedMCPHandler = logMCPMethod(mcpMultiplexer)
-		log.Println("⚠️  WARNING: Running with authentication DISABLED (DISABLE_AUTH=true). Do not expose to public ingress!")
+		securedMCPHandler = authServer.RequireBearer(securedMCPHandler)
 	}
 
 	mux.Handle("/sse", securedMCPHandler)
