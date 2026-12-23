@@ -14,11 +14,14 @@
     "astro": "astro"
   },
   "dependencies": {
-    "@astrojs/starlight": "0.43.2",
-    "astro": "7.4.13",
+    "@astrojs/starlight": "0.43.4",
+    "astro": "7.5.3",
     "sharp": "0.35.6"
   },
   "overrides": {
-    "postcss-selector-parser": "6.1.6"
+    "postcss-selector-parser": "6.1.6",
+    "css-select": "7.0.0",
+    "css-what": "8.1.0",
+    "domutils": "4.1.2"
   }
 }

@@ -17,14 +17,20 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.x'
+          go-version: '1.27.5'
           cache: true
 
       - name: Verify dependencies
         run: go mod verify
 
+      - name: Run go vet
+        run: go vet ./...
+
       - name: Run Go test suite
-        run: go test -v ./...
+        run: go test -race -v ./...
+
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
   build-site:
     name: Test Starlight Site Build
@@ -43,6 +49,10 @@ jobs:
       - name: Install site dependencies
         working-directory: site
         run: npm ci
+
+      - name: Audit site dependencies
+        working-directory: site
+        run: npm audit
 
       - name: Build site
         working-directory: site

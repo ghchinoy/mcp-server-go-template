@@ -13,25 +13,29 @@ description: Technical design and request pipeline specifications.
 ## Ingress ASCII Flow
 
 ```text
-Client (Cursor / OpenCode / Claude / Spark)
+Client (Cursor / OpenCode / Claude / Spark / agy)
        │
        ▼
 ┌─────────────────────────────────────────────────────────────┐
-│                 McpMultiplexerHandler                       │
-│  ┌─────────────────────────────┐  ┌──────────────────────┐  │
-│  │    Streamable HTTP          │  │     Legacy SSE       │  │
-│  │   (Stateless POSTs)         │  │   (GET Streams)      │  │
-│  └──────────────┬──────────────┘  └──────────┬───────────┘  │
-└─────────────────┼────────────────────────────┼──────────────┘
-                  ▼                            ▼
-┌─────────────────────────────────────────────────────────────┐
-│              Stateless OAuth Ingress Middleware             │
-│        (Local HMAC-SHA256 JWT Signature & Scopes Gate)      │
+│             http.NewCrossOriginProtection()                 │
 └──────────────────────────────┬──────────────────────────────┘
                                ▼
 ┌─────────────────────────────────────────────────────────────┐
-│                Registered MCP Tool Handlers                 │
-│         (echo, dictionary_lookup, system_info)              │
+│         go-sdk/auth.RequireBearerToken Middleware           │
+│   (Stateless HS256 JWT v5, RFC 9728, RFC 8707 aud check)    │
+└──────────────────────────────┬──────────────────────────────┘
+                               ▼
+┌─────────────────────────────────────────────────────────────┐
+│                 McpMultiplexerHandler                       │
+│  ┌─────────────────────────────┐  ┌──────────────────────┐  │
+│  │  Streamable HTTP (/mcp)     │  │   Legacy SSE (/sse)  │  │
+│  │  Stateless + 2026-07-28     │  │   (SEP-2596 compat)  │  │
+│  └──────────────┬──────────────┘  └──────────┬───────────┘  │
+└─────────────────┼────────────────────────────┼──────────────┘
+                               ▼
+┌─────────────────────────────────────────────────────────────┐
+│   MCP Server (Tools, Prompts, Resource Templates, Complete) │
+│   + RequireScope Gate + SEP-2549 SetCacheable + log/slog    │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -41,7 +45,8 @@ Client (Cursor / OpenCode / Claude / Spark)
 
 | Feature | Streamable HTTP (`Stateless: true`) | Legacy SSE (`SSEHandler`) |
 | :--- | :--- | :--- |
-| **Request Model** | Independent HTTP POSTs | Persistent GET stream + HTTP POSTs |
-| **Session State** | None (Self-contained) | In-memory session mapping |
+| **Canonical Endpoint** | `/mcp` (plus `/sse` and `/` aliases) | `/sse` |
+| **Request Model** | Independent HTTP POSTs (`server/discover` + SEP-2243 headers) | Persistent GET stream + POST `?sessionId=` |
+| **Session State** | None (self-contained) | In-memory session mapping |
 | **Cold-Start Resilience** | 100% resilient | Requires session affinity |
-| **Target Clients** | OpenCode, Cursor, Spark, agy | Claude Desktop, legacy SSE clients |
+| **Target Clients** | OpenCode, Cursor, Gemini Spark, AGY 2.0, `agy` | Legacy SSE MCP clients |

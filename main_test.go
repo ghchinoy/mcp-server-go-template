@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,47 +16,61 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/modelcontextprotocol/go-sdk/oauthex"
 )
 
-func TestMCPServer_ToolExecution(t *testing.T) {
-	mcpServer := NewMCPServer()
-	multiplexer := NewMcpMultiplexerHandler(func(r *http.Request) *mcp.Server {
-		return mcpServer
-	})
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
 
-	ts := httptest.NewServer(multiplexer)
+func TestMCPServer_StreamableHTTP(t *testing.T) {
+	logger := testLogger()
+	mcpServer := NewMCPServer(logger)
+	authServer := NewAuthServer("test-server", logger)
+	ts := httptest.NewServer(buildHTTPMux(mcpServer, authServer, false, logger))
 	defer ts.Close()
 
 	ctx := t.Context()
-	transport := &mcp.SSEClientTransport{Endpoint: ts.URL + "/sse"}
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	transport := &mcp.StreamableClientTransport{
+		Endpoint:             ts.URL + "/mcp",
+		DisableStandaloneSSE: true,
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "streamable-test-client", Version: "1.0.0"}, nil)
 
 	cs, err := client.Connect(ctx, transport, nil)
 	if err != nil {
-		t.Fatalf("Failed to connect to MCP server: %v", err)
+		t.Fatalf("client.Connect(%q) failed: %v", transport.Endpoint, err)
 	}
 	defer cs.Close()
 
-	// 1. Test List Tools
+	// 1. Verify Tools, Annotations, and Icons
 	toolsResult, err := cs.ListTools(ctx, nil)
 	if err != nil {
-		t.Fatalf("ListTools failed: %v", err)
+		t.Fatalf("cs.ListTools() failed: %v", err)
 	}
-	if len(toolsResult.Tools) < 3 {
-		t.Errorf("Expected at least 3 tools, got %d", len(toolsResult.Tools))
+	if len(toolsResult.Tools) != 4 {
+		t.Fatalf("cs.ListTools() returned %d tools, want 4", len(toolsResult.Tools))
+	}
+	for _, tool := range toolsResult.Tools {
+		if tool.Annotations == nil {
+			t.Errorf("tool %q has nil Annotations, want populated ToolAnnotations", tool.Name)
+		}
+		if len(tool.Icons) == 0 {
+			t.Errorf("tool %q has no Icons, want at least 1", tool.Name)
+		}
 	}
 
 	// 2. Test Echo Tool
 	echoRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "echo",
-		Arguments: map[string]any{"message": "Hello MCP"},
+		Arguments: map[string]any{"message": "Hello MCP 2026"},
 	})
 	if err != nil {
-		t.Fatalf("echo tool call failed: %v", err)
+		t.Fatalf("cs.CallTool(%q) failed: %v", "echo", err)
 	}
 	echoText := echoRes.Content[0].(*mcp.TextContent).Text
-	if !strings.Contains(echoText, "Hello MCP") {
-		t.Errorf("echo tool unexpected output: %s", echoText)
+	if !strings.Contains(echoText, "Hello MCP 2026") {
+		t.Errorf("echo tool output = %q, want substring %q", echoText, "Hello MCP 2026")
 	}
 
 	// 3. Test Dictionary Lookup Tool
@@ -61,11 +79,11 @@ func TestMCPServer_ToolExecution(t *testing.T) {
 		Arguments: map[string]any{"query": "star"},
 	})
 	if err != nil {
-		t.Fatalf("dictionary_lookup failed: %v", err)
+		t.Fatalf("cs.CallTool(%q) failed: %v", "dictionary_lookup", err)
 	}
 	dictText := dictRes.Content[0].(*mcp.TextContent).Text
 	if !strings.Contains(dictText, "celestial") {
-		t.Errorf("dictionary_lookup expected 'celestial', got: %s", dictText)
+		t.Errorf("dictionary_lookup(%q) output = %q, want substring %q", "star", dictText, "celestial")
 	}
 
 	// 4. Test System Info Tool
@@ -74,123 +92,251 @@ func TestMCPServer_ToolExecution(t *testing.T) {
 		Arguments: map[string]any{},
 	})
 	if err != nil {
-		t.Fatalf("system_info failed: %v", err)
+		t.Fatalf("cs.CallTool(%q) failed: %v", "system_info", err)
 	}
 	sysText := sysRes.Content[0].(*mcp.TextContent).Text
 	if !strings.Contains(sysText, "Go Version") {
-		t.Errorf("system_info expected 'Go Version', got: %s", sysText)
+		t.Errorf("system_info output = %q, want substring %q", sysText, "Go Version")
+	}
+
+	// 5. Test Resource Template (lexicon://word/{word}) and Stats Resource
+	templates, err := cs.ListResourceTemplates(ctx, nil)
+	if err != nil {
+		t.Fatalf("cs.ListResourceTemplates() failed: %v", err)
+	}
+	if len(templates.ResourceTemplates) != 1 || templates.ResourceTemplates[0].URITemplate != lexiconURITemplate {
+		t.Fatalf("cs.ListResourceTemplates(nil) = %+v, want template %q", templates.ResourceTemplates, lexiconURITemplate)
+	}
+
+	lexRes, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "lexicon://word/wisdom"})
+	if err != nil {
+		t.Fatalf("cs.ReadResource(%q) failed: %v", "lexicon://word/wisdom", err)
+	}
+	if len(lexRes.Contents) == 0 || !strings.Contains(lexRes.Contents[0].Text, "philosophy") {
+		t.Errorf("ReadResource(%q) = %+v, want entry containing %q", "lexicon://word/wisdom", lexRes.Contents, "philosophy")
+	}
+
+	statsRes, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: statsResourceURI})
+	if err != nil {
+		t.Fatalf("cs.ReadResource(%q) failed: %v", statsResourceURI, err)
+	}
+	if len(statsRes.Contents) == 0 || !strings.Contains(statsRes.Contents[0].Text, "go_version") {
+		t.Errorf("ReadResource(%q) = %+v, want JSON containing %q", statsResourceURI, statsRes.Contents, "go_version")
+	}
+
+	// 6. Test Argument Completions (Prompt + Resource Template)
+	promptComp, err := cs.Complete(ctx, &mcp.CompleteParams{
+		Ref:      &mcp.CompleteReference{Type: "ref/prompt", Name: "guided-lookup"},
+		Argument: mcp.CompleteParamsArgument{Name: "word", Value: "st"},
+	})
+	if err != nil {
+		t.Fatalf("cs.Complete(prompt, %q) failed: %v", "st", err)
+	}
+	if len(promptComp.Completion.Values) != 1 || promptComp.Completion.Values[0] != "star" {
+		t.Errorf("Complete(prompt, %q) = %v, want [star]", "st", promptComp.Completion.Values)
+	}
+
+	resComp, err := cs.Complete(ctx, &mcp.CompleteParams{
+		Ref:      &mcp.CompleteReference{Type: "ref/resource", URI: lexiconURITemplate},
+		Argument: mcp.CompleteParamsArgument{Name: "word", Value: "ha"},
+	})
+	if err != nil {
+		t.Fatalf("cs.Complete(resource, %q) failed: %v", "ha", err)
+	}
+	if len(resComp.Completion.Values) != 1 || resComp.Completion.Values[0] != "haven" {
+		t.Errorf("Complete(resource, %q) = %v, want [haven]", "ha", resComp.Completion.Values)
+	}
+}
+
+func TestMCPServer_LegacySSE(t *testing.T) {
+	logger := testLogger()
+	mcpServer := NewMCPServer(logger)
+	multiplexer := NewMcpMultiplexerHandler(func(_ *http.Request) *mcp.Server {
+		return mcpServer
+	}, logger)
+
+	ts := httptest.NewServer(multiplexer)
+	defer ts.Close()
+
+	ctx := t.Context()
+	transport := &mcp.SSEClientTransport{Endpoint: ts.URL + "/sse"}
+	client := mcp.NewClient(&mcp.Implementation{Name: "sse-test-client", Version: "1.0.0"}, nil)
+
+	cs, err := client.Connect(ctx, transport, nil)
+	if err != nil {
+		t.Fatalf("client.Connect(%q) failed: %v", transport.Endpoint, err)
+	}
+	defer cs.Close()
+
+	toolsResult, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("cs.ListTools() over SSE failed: %v", err)
+	}
+	if len(toolsResult.Tools) != 4 {
+		t.Errorf("cs.ListTools() over SSE returned %d tools, want 4", len(toolsResult.Tools))
 	}
 }
 
 func TestAuth_RequireBearerAndPKCE(t *testing.T) {
-	authServer := NewAuthServer("test-server")
-	mcpServer := NewMCPServer()
-	multiplexer := NewMcpMultiplexerHandler(func(r *http.Request) *mcp.Server {
-		return mcpServer
-	})
-
-	securedHandler := authServer.RequireBearer(multiplexer)
-	ts := httptest.NewServer(securedHandler)
+	logger := testLogger()
+	authServer := NewAuthServer("test-server", logger)
+	mcpServer := NewMCPServer(logger)
+	ts := httptest.NewServer(buildHTTPMux(mcpServer, authServer, true, logger))
 	defer ts.Close()
 
-	// 1. Request without token must return 401
-	resp, err := http.Get(ts.URL + "/sse")
+	// 1. Request without token must return 401 with RFC 9728 protected-resource metadata URL
+	resp, err := http.Post(ts.URL+"/mcp", "application/json", strings.NewReader(`{}`))
 	if err != nil {
-		t.Fatalf("GET /sse failed: %v", err)
+		t.Fatalf("POST /mcp without token failed: %v", err)
 	}
+	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
-		t.Errorf("Expected status 401 for missing token, got %d", resp.StatusCode)
+		t.Errorf("POST /mcp status = %d, want %d", resp.StatusCode, http.StatusUnauthorized)
 	}
 	wwwAuth := resp.Header.Get("WWW-Authenticate")
-	if !strings.Contains(wwwAuth, "missing_token") {
-		t.Errorf("Expected WWW-Authenticate header with missing_token, got: %s", wwwAuth)
+	wantMetaURL := ts.URL + protectedResourcePath
+	if !strings.Contains(wwwAuth, wantMetaURL) {
+		t.Errorf("WWW-Authenticate = %q, want RFC 9728 resource_metadata %q", wwwAuth, wantMetaURL)
 	}
 
-	// 2. PKCE Authorization + Exchange Flow
+	// 2. OAuth 2.1: query-string bearer tokens must be rejected
+	validToken, err := authServer.GenerateAccessTokenForResource("developer@example.com", []string{"tools:read", "tools:execute"}, time.Hour, ts.URL, ts.URL+"/mcp")
+	if err != nil {
+		t.Fatalf("GenerateAccessTokenForResource(%q, %q) failed: %v", "developer@example.com", ts.URL+"/mcp", err)
+	}
+	queryResp, err := http.Post(ts.URL+"/mcp?token="+url.QueryEscape(validToken), "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("POST /mcp?token=... failed: %v", err)
+	}
+	queryResp.Body.Close()
+	if queryResp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("POST /mcp?token=... status = %d, want %d (query tokens disallowed by OAuth 2.1)", queryResp.StatusCode, http.StatusUnauthorized)
+	}
+
+	// 3. RFC 7591 Dynamic Client Registration
+	regPayload := `{"client_name":"test-client","redirect_uris":["http://127.0.0.1:8080/callback"]}`
+	regResp, err := http.Post(ts.URL+"/api/oauth/register", "application/json", strings.NewReader(regPayload))
+	if err != nil {
+		t.Fatalf("POST /api/oauth/register failed: %v", err)
+	}
+	defer regResp.Body.Close()
+	if regResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/oauth/register status = %d, want %d", regResp.StatusCode, http.StatusCreated)
+	}
+	var regClient RegisteredClient
+	if err := json.NewDecoder(regResp.Body).Decode(&regClient); err != nil {
+		t.Fatalf("decoding registration response failed: %v", err)
+	}
+
+	// 4. Reject unregistered redirect_uri (prevents open redirect / auth code theft)
 	codeVerifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 	h := sha256.Sum256([]byte(codeVerifier))
 	codeChallenge := base64.RawURLEncoding.EncodeToString(h[:])
 
-	// Create test client and authorize
-	authServer.mu.Lock()
-	authServer.clients["client-123"] = RegisteredClient{
-		ClientID:     "client-123",
-		RedirectURIs: []string{"http://127.0.0.1:8080/callback"},
+	badAuthReq := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/authorize?client_id=%s&redirect_uri=%s&code_challenge=%s&code_challenge_method=S256",
+			url.QueryEscape(regClient.ClientID), url.QueryEscape("https://evil.example/cb"), codeChallenge), nil)
+	badAuthRec := httptest.NewRecorder()
+	authServer.HandleAuthorize(badAuthRec, badAuthReq)
+	if badAuthRec.Code != http.StatusBadRequest {
+		t.Errorf("HandleAuthorize(unregistered redirect_uri) status = %d, want %d", badAuthRec.Code, http.StatusBadRequest)
 	}
-	authServer.mu.Unlock()
 
-	reqURL := fmt.Sprintf("/authorize?client_id=client-123&redirect_uri=%s&code_challenge=%s&code_challenge_method=S256&state=xyz",
-		url.QueryEscape("http://127.0.0.1:8080/callback"), codeChallenge)
-
-	authReq := httptest.NewRequest("GET", reqURL, nil)
+	// 5. Valid PKCE S256 Authorize + RFC 9207 iss + RFC 8707 resource Token Exchange
+	authURL := fmt.Sprintf("/authorize?client_id=%s&redirect_uri=%s&code_challenge=%s&code_challenge_method=S256&state=xyz&resource=%s",
+		url.QueryEscape(regClient.ClientID),
+		url.QueryEscape("http://127.0.0.1:9999/callback"), // RFC 8252 loopback port agnosticism
+		codeChallenge,
+		url.QueryEscape(ts.URL+"/mcp"),
+	)
+	authReq := httptest.NewRequest(http.MethodGet, authURL, nil)
+	authReq.Host = strings.TrimPrefix(ts.URL, "http://")
 	authRec := httptest.NewRecorder()
 	authServer.HandleAuthorize(authRec, authReq)
 
 	if authRec.Code != http.StatusFound {
-		t.Fatalf("Authorize expected 302 redirect, got %d", authRec.Code)
+		t.Fatalf("HandleAuthorize(%q) status = %d, want %d: %s", authURL, authRec.Code, http.StatusFound, authRec.Body.String())
 	}
-
-	loc := authRec.Header().Get("Location")
-	locURL, err := url.Parse(loc)
+	locURL, err := url.Parse(authRec.Header().Get("Location"))
 	if err != nil {
-		t.Fatalf("Failed to parse redirect location: %v", err)
+		t.Fatalf("url.Parse(%q) failed: %v", authRec.Header().Get("Location"), err)
 	}
 	code := locURL.Query().Get("code")
 	if code == "" {
-		t.Fatal("Expected authorization code in redirect location")
+		t.Fatalf("HandleAuthorize(%q) redirect %q missing code query parameter", authURL, locURL.String())
+	}
+	if gotIss := locURL.Query().Get("iss"); gotIss != ts.URL {
+		t.Errorf("HandleAuthorize(%q) redirect iss = %q, want %q (RFC 9207)", authURL, gotIss, ts.URL)
 	}
 
-	// Exchange Code for Access Token
 	form := url.Values{}
 	form.Set("code", code)
 	form.Set("code_verifier", codeVerifier)
-	form.Set("redirect_uri", "http://127.0.0.1:8080/callback")
+	form.Set("client_id", regClient.ClientID)
+	form.Set("redirect_uri", "http://127.0.0.1:9999/callback")
+	form.Set("resource", ts.URL+"/mcp")
 
-	tokenReq := httptest.NewRequest("POST", "/api/oauth/token", strings.NewReader(form.Encode()))
-	tokenReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	tokenRec := httptest.NewRecorder()
-	authServer.HandleTokenExchange(tokenRec, tokenReq)
-
-	if tokenRec.Code != http.StatusOK {
-		t.Fatalf("Token exchange failed with code %d: %s", tokenRec.Code, tokenRec.Body.String())
-	}
-
-	// 3. Connect MCP client using generated valid token
-	token, err := authServer.GenerateAccessToken("developer@example.com", []string{"tools:read", "tools:execute"}, time.Hour)
+	tokenResp, err := http.Post(ts.URL+"/api/oauth/token", "application/x-www-form-urlencoded", strings.NewReader(form.Encode()))
 	if err != nil {
-		t.Fatalf("Failed to generate token: %v", err)
+		t.Fatalf("POST /api/oauth/token failed: %v", err)
+	}
+	defer tokenResp.Body.Close()
+	if tokenResp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(tokenResp.Body)
+		t.Fatalf("POST /api/oauth/token status = %d, want %d: %s", tokenResp.StatusCode, http.StatusOK, string(body))
+	}
+	var tokenBody struct {
+		AccessToken string `json:"access_token"`
+		TokenType   string `json:"token_type"`
+	}
+	if err := json.NewDecoder(tokenResp.Body).Decode(&tokenBody); err != nil {
+		t.Fatalf("decoding token response failed: %v", err)
 	}
 
+	// 6. Connect MCP client over Streamable HTTP using exchanged Bearer token
 	ctx := t.Context()
-	transport := &mcp.SSEClientTransport{
-		Endpoint: ts.URL + "/sse",
+	transport := &mcp.StreamableClientTransport{
+		Endpoint:             ts.URL + "/mcp",
+		DisableStandaloneSSE: true,
 		HTTPClient: &http.Client{
-			Transport: &bearerRoundTripper{token: token},
+			Transport: &bearerRoundTripper{token: tokenBody.AccessToken},
 		},
 	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
-
+	client := mcp.NewClient(&mcp.Implementation{Name: "auth-streamable-client", Version: "1.0.0"}, nil)
 	cs, err := client.Connect(ctx, transport, nil)
 	if err != nil {
-		t.Fatalf("Failed to connect with valid token: %v", err)
+		t.Fatalf("authenticated client.Connect(%q) failed: %v", transport.Endpoint, err)
 	}
 	defer cs.Close()
 
 	toolsResult, err := cs.ListTools(ctx, nil)
 	if err != nil || len(toolsResult.Tools) == 0 {
-		t.Fatalf("Authenticated ListTools failed: %v", err)
+		t.Fatalf("authenticated ListTools() failed: %v", err)
+	}
+
+	// 7. Token bound to a different RFC 8707 resource must be rejected
+	wrongAudToken, err := authServer.GenerateAccessTokenForResource("developer@example.com", []string{"tools:read"}, time.Hour, ts.URL, "https://other-mcp.example/mcp")
+	if err != nil {
+		t.Fatalf("GenerateAccessTokenForResource(wrong aud) failed: %v", err)
+	}
+	wrongAudReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", bytes.NewBufferString(`{}`))
+	wrongAudReq.Header.Set("Authorization", "Bearer "+wrongAudToken)
+	wrongAudReq.Header.Set("Content-Type", "application/json")
+	wrongAudResp, err := http.DefaultClient.Do(wrongAudReq)
+	if err != nil {
+		t.Fatalf("POST /mcp with wrong audience failed: %v", err)
+	}
+	wrongAudResp.Body.Close()
+	if wrongAudResp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("POST /mcp with wrong aud status = %d, want %d", wrongAudResp.StatusCode, http.StatusUnauthorized)
 	}
 }
 
 func TestAuth_GranularScopeGating(t *testing.T) {
-	authServer := NewAuthServer("test-server")
-	mcpServer := NewMCPServer()
-	multiplexer := NewMcpMultiplexerHandler(func(r *http.Request) *mcp.Server {
-		return mcpServer
-	})
-
-	securedHandler := authServer.RequireBearer(multiplexer)
-	ts := httptest.NewServer(securedHandler)
+	logger := testLogger()
+	authServer := NewAuthServer("test-server", logger)
+	mcpServer := NewMCPServer(logger)
+	ts := httptest.NewServer(buildHTTPMux(mcpServer, authServer, true, logger))
 	defer ts.Close()
 
 	ctx := t.Context()
@@ -198,11 +344,12 @@ func TestAuth_GranularScopeGating(t *testing.T) {
 	// 1. Caller with read-only scopes (missing 'admin:access')
 	readOnlyToken, err := authServer.GenerateAccessToken("user@example.com", []string{"tools:read"}, time.Hour)
 	if err != nil {
-		t.Fatalf("Failed to generate read-only token: %v", err)
+		t.Fatalf("GenerateAccessToken(read-only) failed: %v", err)
 	}
 
-	readTransport := &mcp.SSEClientTransport{
-		Endpoint: ts.URL + "/sse",
+	readTransport := &mcp.StreamableClientTransport{
+		Endpoint:             ts.URL + "/mcp",
+		DisableStandaloneSSE: true,
 		HTTPClient: &http.Client{
 			Transport: &bearerRoundTripper{token: readOnlyToken},
 		},
@@ -210,34 +357,34 @@ func TestAuth_GranularScopeGating(t *testing.T) {
 	readClient := mcp.NewClient(&mcp.Implementation{Name: "read-client", Version: "1.0.0"}, nil)
 	readSession, err := readClient.Connect(ctx, readTransport, nil)
 	if err != nil {
-		t.Fatalf("Failed to connect read client: %v", err)
+		t.Fatalf("readClient.Connect() failed: %v", err)
 	}
 	defer readSession.Close()
 
-	// Attempting privileged tool call must return IsError = true (Permission Denied)
 	deniedRes, err := readSession.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "admin_purge_cache",
 		Arguments: map[string]any{"partition": "all"},
 	})
 	if err != nil {
-		t.Fatalf("Unexpected protocol error on denied tool call: %v", err)
+		t.Fatalf("CallTool(admin_purge_cache, read-only) protocol error: %v", err)
 	}
 	if !deniedRes.IsError {
-		t.Errorf("Expected IsError=true for unprivileged tool call, got false")
+		t.Errorf("CallTool(admin_purge_cache, read-only).IsError = false, want true")
 	}
 	errText := deniedRes.Content[0].(*mcp.TextContent).Text
 	if !strings.Contains(errText, "Permission Denied") {
-		t.Errorf("Expected 'Permission Denied' in error text, got: %s", errText)
+		t.Errorf("CallTool(admin_purge_cache, read-only) text = %q, want substring %q", errText, "Permission Denied")
 	}
 
 	// 2. Caller with 'admin:access' scope
 	adminToken, err := authServer.GenerateAccessToken("admin@example.com", []string{"tools:read", "admin:access"}, time.Hour)
 	if err != nil {
-		t.Fatalf("Failed to generate admin token: %v", err)
+		t.Fatalf("GenerateAccessToken(admin) failed: %v", err)
 	}
 
-	adminTransport := &mcp.SSEClientTransport{
-		Endpoint: ts.URL + "/sse",
+	adminTransport := &mcp.StreamableClientTransport{
+		Endpoint:             ts.URL + "/mcp",
+		DisableStandaloneSSE: true,
 		HTTPClient: &http.Client{
 			Transport: &bearerRoundTripper{token: adminToken},
 		},
@@ -245,7 +392,7 @@ func TestAuth_GranularScopeGating(t *testing.T) {
 	adminClient := mcp.NewClient(&mcp.Implementation{Name: "admin-client", Version: "1.0.0"}, nil)
 	adminSession, err := adminClient.Connect(ctx, adminTransport, nil)
 	if err != nil {
-		t.Fatalf("Failed to connect admin client: %v", err)
+		t.Fatalf("adminClient.Connect() failed: %v", err)
 	}
 	defer adminSession.Close()
 
@@ -254,14 +401,109 @@ func TestAuth_GranularScopeGating(t *testing.T) {
 		Arguments: map[string]any{"partition": "sessions"},
 	})
 	if err != nil {
-		t.Fatalf("Privileged tool call failed: %v", err)
+		t.Fatalf("CallTool(admin_purge_cache, admin) failed: %v", err)
 	}
 	if adminRes.IsError {
-		t.Errorf("Expected IsError=false for authorized admin call, got true")
+		t.Errorf("CallTool(admin_purge_cache, admin).IsError = true, want false")
 	}
 	adminText := adminRes.Content[0].(*mcp.TextContent).Text
 	if !strings.Contains(adminText, "successfully flushed partition") {
-		t.Errorf("Expected success message, got: %s", adminText)
+		t.Errorf("CallTool(admin_purge_cache, admin) text = %q, want substring %q", adminText, "successfully flushed partition")
+	}
+}
+
+func TestProtectedResourceMetadata_Endpoints(t *testing.T) {
+	logger := testLogger()
+	authServer := NewAuthServer("test-server", logger)
+	mcpServer := NewMCPServer(logger)
+	ts := httptest.NewServer(buildHTTPMux(mcpServer, authServer, true, logger))
+	defer ts.Close()
+
+	cases := []struct {
+		path         string
+		wantResource string
+	}{
+		{path: protectedResourcePath, wantResource: ts.URL + "/mcp"},
+		{path: protectedResourcePath + "/mcp", wantResource: ts.URL + "/mcp"},
+		{path: protectedResourcePath + "/sse", wantResource: ts.URL + "/sse"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.path, func(t *testing.T) {
+			resp, err := http.Get(ts.URL + tc.path)
+			if err != nil {
+				t.Fatalf("GET %q failed: %v", tc.path, err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET %q status = %d, want %d", tc.path, resp.StatusCode, http.StatusOK)
+			}
+			var meta oauthex.ProtectedResourceMetadata
+			if err := json.NewDecoder(resp.Body).Decode(&meta); err != nil {
+				t.Fatalf("decoding metadata from %q failed: %v", tc.path, err)
+			}
+			if meta.Resource != tc.wantResource {
+				t.Errorf("GET %q resource = %q, want %q", tc.path, meta.Resource, tc.wantResource)
+			}
+			if len(meta.BearerMethodsSupported) != 1 || meta.BearerMethodsSupported[0] != "header" {
+				t.Errorf("GET %q bearer_methods_supported = %v, want [header]", tc.path, meta.BearerMethodsSupported)
+			}
+		})
+	}
+}
+
+func TestSafeHTTPClient_BlocksLoopback(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	client := SafeHTTPClient()
+	_, err := client.Get(target.URL)
+	if err == nil {
+		t.Fatalf("SafeHTTPClient.Get(%q) succeeded, want SSRF loopback block error", target.URL)
+	}
+	if !strings.Contains(err.Error(), "SSRF defense") {
+		t.Errorf("SafeHTTPClient.Get(%q) error = %v, want substring %q", target.URL, err, "SSRF defense")
+	}
+}
+
+func TestSetCacheablePolicy(t *testing.T) {
+	cases := []struct {
+		name      string
+		req       mcp.Request
+		wantTTL   int
+		wantScope string
+	}{
+		{
+			name:      "stats resource is live and private",
+			req:       &mcp.ReadResourceRequest{Params: &mcp.ReadResourceParams{URI: statsResourceURI}},
+			wantTTL:   0,
+			wantScope: "private",
+		},
+		{
+			name:      "lexicon resource is public and cached",
+			req:       &mcp.ReadResourceRequest{Params: &mcp.ReadResourceParams{URI: "lexicon://word/star"}},
+			wantTTL:   lexiconEntryCacheTTLMs,
+			wantScope: "public",
+		},
+		{
+			name:      "list requests are public and cached",
+			req:       &mcp.ListToolsRequest{Params: &mcp.ListToolsParams{}},
+			wantTTL:   listCacheTTLMs,
+			wantScope: "public",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var c mcp.Cacheable
+			setCacheablePolicy(t.Context(), tc.req, &c)
+			if c.TTLMs != tc.wantTTL || c.CacheScope != tc.wantScope {
+				t.Errorf("setCacheablePolicy(%T) = (ttlMs=%d, scope=%q), want (ttlMs=%d, scope=%q)",
+					tc.req, c.TTLMs, c.CacheScope, tc.wantTTL, tc.wantScope)
+			}
+		})
 	}
 }
 

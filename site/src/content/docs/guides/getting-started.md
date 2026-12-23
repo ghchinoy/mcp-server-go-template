@@ -5,7 +5,7 @@ description: Clone, build, run, and test your Go MCP server in minutes.
 
 ## Prerequisites
 
-* **Go 1.26 or higher** installed.
+* **Go 1.27.5 or higher** installed.
 * **Git** installed.
 
 ## 1. Clone the Template
@@ -21,18 +21,22 @@ cd mcp-server-go-template
 go run .
 ```
 
-The server starts immediately on port `8080`:
-* **MCP Ingress Endpoint:** `http://localhost:8080/sse`
-* **OAuth AS Discovery:** `http://localhost:8080/.well-known/oauth-authorization-server`
-* **Protected Resource Metadata:** `http://localhost:8080/.well-known/oauth-protected-resource`
+The server starts on port `8080`:
+* **Canonical MCP Endpoint (Streamable HTTP):** `http://localhost:8080/mcp`
+* **Legacy SSE Alias:** `http://localhost:8080/sse`
+* **Protected Resource Metadata (RFC 9728):** `http://localhost:8080/.well-known/oauth-protected-resource`
+* **OAuth AS Discovery (RFC 8414):** `http://localhost:8080/.well-known/oauth-authorization-server`
 * **Health Liveness Check:** `http://localhost:8080/healthz`
 
 ## 3. Generate a Testing Bearer Token
 
-Generate a 24-hour signed JWT for local tool execution:
+Generate a 24-hour signed JWT v5 token for local tool execution:
 
 ```bash
 make token UID=developer@example.com
+
+# Include privileged admin scope:
+go run . token admin@example.com --scope admin:access
 ```
 
 ## 4. Run the Integration Tests
@@ -41,7 +45,7 @@ make token UID=developer@example.com
 make test
 ```
 
-All client-server integration tests run using Go's standard `httptest.NewServer` and `mcp.NewClient`.
+All client-server integration tests run using Go's standard `httptest.NewServer`, `mcp.StreamableClientTransport`, `mcp.SSEClientTransport`, and `mcp.NewClient`.
 
 ---
 
@@ -51,4 +55,4 @@ To customize tools and integrations without writing boilerplate by hand, open yo
 
 > *"Let's start building a production-grade MCP server using the Go template."*
 
-The assistant will use the bundled **`mcp-go-scaffolder`** skill to guide you through defining typed argument structs, implementing dual-emit handlers, configuring stateless transport multiplexing, and generating integration tests.
+The assistant uses the bundled **`mcp-go-scaffolder`** skill to guide you through defining typed argument structs, implementing dual-emit handlers, configuring stateless transport multiplexing, and generating integration tests.

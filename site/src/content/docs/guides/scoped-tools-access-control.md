@@ -1,18 +1,18 @@
 ---
 title: Granular Per-Tool Scopes & Access Control
-description: Implementing the Principle of Least Privilege in Go MCP servers using generic RequireScope decorators.
+description: Implementing the Principle of Least Privilege in Go MCP servers using go-sdk/auth TokenInfo and generic RequireScope decorators.
 ---
 
 ## 1. The Coarse Gating Anti-Pattern
 
-Most basic MCP tutorials only implement **coarse-grained endpoint gating**:
+Basic MCP tutorials implement only **coarse-grained endpoint gating**:
 
 ```go
-// The entire /sse endpoint requires "tools:read"
-mux.Handle("/sse", gate("tools:read", mcpHandler))
+// The entire /mcp endpoint requires "tools:read"
+mux.Handle("/mcp", gate("tools:read", mcpHandler))
 ```
 
-This works if every tool on your server shares identical risk and cost profiles. In production, an MCP server often aggregates tools with varying privileges:
+This works only when every tool shares identical risk and cost profiles. In production, a single MCP server aggregates tools with distinct privilege boundaries:
 
 | Tool | Action | Risk Level | Required Scope |
 | :--- | :--- | :--- | :--- |
@@ -21,26 +21,19 @@ This works if every tool on your server shares identical risk and cost profiles.
 | `admin_purge_cache` | Flushes system state | High risk / Privileged | `admin:access` |
 | `generate_audio` | Invokes GPU proxy | High cost per call | `audio:generate` |
 
-Because all tools are dispatched over the **same multiplexed connection**, gating `/sse` at the HTTP route level cannot prevent a client with `tools:read` from calling `admin_purge_cache`.
+Because all tools are dispatched over the **same multiplexed endpoint**, gating `/mcp` at the HTTP route level cannot prevent a client holding `tools:read` from invoking `admin_purge_cache`.
 
 ---
 
-## 2. Context-Propagated JWT Claims
+## 2. Context-Propagated `auth.TokenInfo`
 
-To enforce authorization per tool, the ingress middleware stashes the parsed token claims into Go's request context:
+The official `go-sdk/auth.RequireBearerToken` middleware calls `AuthServer.VerifyToken` and populates `*auth.TokenInfo` (containing `UserID`, `Scopes`, and `Expiration`) on Go's request context.
 
-```go
-// Stash claims in request context during ingress middleware
-if claims, ok := token.Claims.(jwt.MapClaims); ok {
-    r = r.WithContext(ContextWithClaims(r.Context(), claims))
-}
-```
-
-Downstream tool handlers extract claims from the `context.Context` passed by the SDK:
+Downstream tool handlers read scopes from `auth.TokenInfoFromContext(ctx)` (with a fallback to `ClaimsFromContext(ctx)` for custom test harnesses):
 
 ```go
-claims, ok := ClaimsFromContext(ctx)
-if !ok || !HasScope(claims, "admin:access") {
+info := sdkauth.TokenInfoFromContext(ctx)
+if !tokenInfoHasScope(info, "admin:access") {
     // Deny tool execution
 }
 ```
@@ -49,7 +42,7 @@ if !ok || !HasScope(claims, "admin:access") {
 
 ## 3. Generic Type-Safe Tool Decorators
 
-Using Go generics, you can wrap any tool handler with `RequireScope[In, Out any]` without writing repetitive boilerplate inside your business logic:
+Using Go generics, wrap any tool handler with `RequireScope[In, Out any]` without repeating authorization checks inside business logic:
 
 ```go
 func RequireScope[In, Out any](
@@ -57,8 +50,13 @@ func RequireScope[In, Out any](
     handler func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, Out, error),
 ) func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, Out, error) {
     return func(ctx context.Context, req *mcp.CallToolRequest, args In) (*mcp.CallToolResult, Out, error) {
-        claims, ok := ClaimsFromContext(ctx)
-        if !ok || !HasScope(claims, requiredScope) {
+        authorized := tokenInfoHasScope(sdkauth.TokenInfoFromContext(ctx), requiredScope)
+        if !authorized {
+            if claims, ok := ClaimsFromContext(ctx); ok {
+                authorized = HasScope(claims, requiredScope)
+            }
+        }
+        if !authorized {
             var zeroOut Out
             return &mcp.CallToolResult{
                 Content: []mcp.Content{
@@ -82,23 +80,35 @@ func RequireScope[In, Out any](
 
 ## 4. Declarative Tool Registration in `mcp.go`
 
-Tool registration becomes concise and self-documenting:
+Combine `RequireScope` with explicit `ToolAnnotations` (`ReadOnlyHint`, `DestructiveHint`, `IdempotentHint`, `OpenWorldHint`):
 
 ```go
-// Baseline read-only tool (accessible to any authenticated client)
+// Baseline read-only tool
 mcp.AddTool(server, &mcp.Tool{
     Name:        "dictionary_lookup",
     Title:       "Dictionary Lookup",
     Description: "Searches vocabulary terms.",
-    Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+    Annotations: &mcp.ToolAnnotations{
+        Title:           "Dictionary Lookup",
+        ReadOnlyHint:    true,
+        DestructiveHint: boolPtr(false),
+        IdempotentHint:  true,
+        OpenWorldHint:   boolPtr(false),
+    },
 }, dictionaryLookupHandler)
 
-// Privileged administrative tool (gated by 'admin:access')
+// Privileged destructive tool (gated by 'admin:access')
 mcp.AddTool(server, &mcp.Tool{
     Name:        "admin_purge_cache",
     Title:       "Purge System Cache",
     Description: "Flushes runtime cache partitions (requires 'admin:access' scope).",
-    Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false},
+    Annotations: &mcp.ToolAnnotations{
+        Title:           "Purge System Cache",
+        ReadOnlyHint:    false,
+        DestructiveHint: boolPtr(true),
+        IdempotentHint:  true,
+        OpenWorldHint:   boolPtr(false),
+    },
 }, RequireScope("admin:access", adminPurgeCacheHandler))
 ```
 
@@ -106,4 +116,4 @@ mcp.AddTool(server, &mcp.Tool{
 
 ## 5. Step-Up Guidance & Error Payloads
 
-When an unprivileged client attempts to execute a restricted tool, the server returns an explicit `IsError: true` payload detailing the missing scope. AI assistants interpret this payload to inform the user or initiate a step-up authorization flow rather than hallucinating tool failures.
+When an unprivileged client invokes a restricted tool, the server returns an `IsError: true` tool result naming the missing scope. AI clients read this error to inform the user or trigger an incremental consent flow instead of retrying blindly.

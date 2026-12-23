@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"net/url"
 	"runtime"
 	"strings"
 	"time"
@@ -11,18 +13,62 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-var serverStartTime = time.Now()
+const (
+	serverVersion          = "2.0.0"
+	serverWebsiteURL       = "https://github.com/ghchinoy/mcp-server-go-template"
+	lexiconResourcePrefix  = "lexicon://word/"
+	lexiconURITemplate     = "lexicon://word/{word}"
+	statsResourceURI       = "template://stats"
+	listCacheTTLMs         = 60_000
+	lexiconEntryCacheTTLMs = 300_000
+	keepAliveInterval      = 30 * time.Second
+	keepAliveFailureLimit  = 3
+	serverIconDataURI      = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMDBBREQ4IiBzdHJva2Utd2lkdGg9IjIiPjxjaXJjbGUgY3g9IjEyIiBjeT0iMTIiIHI9IjkiLz48cGF0aCBkPSJNOCAxMmg4TTEyIDh2OCIvPjwvc3ZnPg=="
+)
 
-// NewMCPServer instantiates and configures a new MCP server instance with
-// registered tools, prompts, and resources.
-func NewMCPServer() *mcp.Server {
+var (
+	serverStartTime = time.Now()
+	sharedSchemas   = mcp.NewSchemaCache()
+)
+
+func boolPtr(v bool) *bool { return &v }
+
+// NewMCPServer instantiates and configures a modern MCP 2026-07-28 compliant server
+// instance with dual-emit tools, resource templates, completions, icons, and
+// SEP-2549 client-side cache hints.
+func NewMCPServer(logger *slog.Logger) *mcp.Server {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	serverIcon := []mcp.Icon{
+		{
+			Source:   serverIconDataURI,
+			MIMEType: "image/svg+xml",
+			Sizes:    []string{"any"},
+		},
+	}
+
 	server := mcp.NewServer(&mcp.Implementation{
-		Name:    "mcp-server-go-template",
-		Version: "1.0.0",
+		Name:        serverName,
+		Title:       "Go MCP Server Template",
+		Description: "Stateless, dual-transport, zero-trust Model Context Protocol server starter template in Go.",
+		Version:     serverVersion,
+		WebsiteURL:  serverWebsiteURL,
+		Icons:       serverIcon,
 	}, &mcp.ServerOptions{
-		Instructions: "You are connected to a production-grade Go MCP Server. " +
-			"Use the provided tools to search dictionary definitions, query system diagnostics, or echo payloads.",
-		KeepAlive: 30 * time.Second,
+		Instructions: "You are connected to a production-grade Go MCP Server supporting MCP 2026-07-28. " +
+			"Use the provided tools to search dictionary definitions, query system diagnostics, or echo payloads, " +
+			"and read lexicon://word/{word} resources for direct vocabulary lookups.",
+		Logger:                    logger,
+		KeepAlive:                 keepAliveInterval,
+		KeepAliveFailureThreshold: keepAliveFailureLimit,
+		SchemaCache:               sharedSchemas,
+		// Explicitly omit the deprecated MCP logging capability (SEP-2577);
+		// tools, prompts, resources, and completions are inferred from registrations.
+		Capabilities:      &mcp.ServerCapabilities{},
+		CompletionHandler: completionHandler,
+		SetCacheable:      setCacheablePolicy,
 	})
 
 	// ── 1. Register Tools ───────────────────────────────────────────────────
@@ -32,7 +78,14 @@ func NewMCPServer() *mcp.Server {
 		Name:        "echo",
 		Title:       "Echo Message",
 		Description: "Echoes back the provided message payload with metadata.",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		Icons:       serverIcon,
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Echo Message",
+			ReadOnlyHint:    true,
+			DestructiveHint: boolPtr(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   boolPtr(false),
+		},
 	}, echoHandler)
 
 	// Tool 2: Dictionary Lookup
@@ -40,7 +93,14 @@ func NewMCPServer() *mcp.Server {
 		Name:        "dictionary_lookup",
 		Title:       "Dictionary Lookup",
 		Description: "Searches vocabulary terms across definitions, parts of speech, and categories.",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		Icons:       serverIcon,
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Dictionary Lookup",
+			ReadOnlyHint:    true,
+			DestructiveHint: boolPtr(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   boolPtr(false),
+		},
 	}, dictionaryLookupHandler)
 
 	// Tool 3: System Info
@@ -48,7 +108,14 @@ func NewMCPServer() *mcp.Server {
 		Name:        "system_info",
 		Title:       "System Diagnostics",
 		Description: "Returns runtime server diagnostics, platform details, and uptime.",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		Icons:       serverIcon,
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "System Diagnostics",
+			ReadOnlyHint:    true,
+			DestructiveHint: boolPtr(false),
+			IdempotentHint:  false,
+			OpenWorldHint:   boolPtr(false),
+		},
 	}, systemInfoHandler)
 
 	// Tool 4: Admin Purge Cache (Granular Scope Gated via RequireScope)
@@ -56,7 +123,14 @@ func NewMCPServer() *mcp.Server {
 		Name:        "admin_purge_cache",
 		Title:       "Purge System Cache",
 		Description: "Flushes runtime cache partitions (requires 'admin:access' scope).",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false},
+		Icons:       serverIcon,
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Purge System Cache",
+			ReadOnlyHint:    false,
+			DestructiveHint: boolPtr(true),
+			IdempotentHint:  true,
+			OpenWorldHint:   boolPtr(false),
+		},
 	}, RequireScope("admin:access", adminPurgeCacheHandler))
 
 	// ── 2. Register Prompts ─────────────────────────────────────────────────
@@ -65,10 +139,11 @@ func NewMCPServer() *mcp.Server {
 		Name:        "guided-lookup",
 		Title:       "Guided Dictionary Lookup",
 		Description: "Guides the assistant to look up a word and provide etymological context.",
+		Icons:       serverIcon,
 		Arguments: []*mcp.PromptArgument{
 			{Name: "word", Title: "Word to Lookup", Description: "The term or keyword to analyze", Required: true},
 		},
-	}, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	}, func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
 		word := req.Params.Arguments["word"]
 		promptText := fmt.Sprintf(
 			"Please use the `dictionary_lookup` tool to find the definition of %q. "+
@@ -85,15 +160,16 @@ func NewMCPServer() *mcp.Server {
 		}, nil
 	})
 
-	// ── 3. Register Resources ───────────────────────────────────────────────
+	// ── 3. Register Resources & Resource Templates ──────────────────────────
 
 	server.AddResource(&mcp.Resource{
-		URI:         "template://stats",
+		URI:         statsResourceURI,
 		Name:        "ServerStats",
 		Title:       "Server Statistics",
 		Description: "Live server uptime and runtime memory statistics.",
 		MIMEType:    "application/json",
-	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		Icons:       serverIcon,
+	}, func(_ context.Context, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		var mem runtime.MemStats
 		runtime.ReadMemStats(&mem)
 
@@ -108,13 +184,13 @@ func NewMCPServer() *mcp.Server {
 
 		data, err := json.MarshalIndent(stats, "", "  ")
 		if err != nil {
-			return nil, fmt.Errorf("failed to marshal resource stats: %w", err)
+			return nil, fmt.Errorf("marshaling resource stats: %w", err)
 		}
 
 		return &mcp.ReadResourceResult{
 			Contents: []*mcp.ResourceContents{
 				{
-					URI:      "template://stats",
+					URI:      statsResourceURI,
 					MIMEType: "application/json",
 					Text:     string(data),
 				},
@@ -122,22 +198,118 @@ func NewMCPServer() *mcp.Server {
 		}, nil
 	})
 
+	server.AddResourceTemplate(&mcp.ResourceTemplate{
+		URITemplate: lexiconURITemplate,
+		Name:        "LexiconEntry",
+		Title:       "Lexicon Word Entry",
+		Description: "Returns a single dictionary entry by word slug (e.g. lexicon://word/star).",
+		MIMEType:    "application/json",
+		Icons:       serverIcon,
+	}, lexiconResourceHandler)
+
 	return server
+}
+
+// setCacheablePolicy applies SEP-2549 client caching hints across discover, list,
+// and resource read responses.
+func setCacheablePolicy(_ context.Context, req mcp.Request, cacheable *mcp.Cacheable) {
+	switch params := req.GetParams().(type) {
+	case *mcp.ReadResourceParams:
+		if params.URI == statsResourceURI {
+			cacheable.TTLMs = 0
+			cacheable.CacheScope = "private"
+			return
+		}
+		if strings.HasPrefix(params.URI, lexiconResourcePrefix) {
+			cacheable.TTLMs = lexiconEntryCacheTTLMs
+			cacheable.CacheScope = "public"
+			return
+		}
+	default:
+		// server/discover, tools/list, prompts/list, resources/list, resources/templates/list
+		cacheable.TTLMs = listCacheTTLMs
+		cacheable.CacheScope = "public"
+	}
+}
+
+// completionHandler serves argument autocompletion for guided-lookup prompt and
+// lexicon://word/{word} resource template arguments.
+func completionHandler(_ context.Context, req *mcp.CompleteRequest) (*mcp.CompleteResult, error) {
+	if req.Params == nil || req.Params.Ref == nil {
+		return &mcp.CompleteResult{Completion: mcp.CompletionResultDetails{Values: []string{}}}, nil
+	}
+
+	isWordArg := req.Params.Argument.Name == "word" &&
+		((req.Params.Ref.Type == "ref/prompt" && req.Params.Ref.Name == "guided-lookup") ||
+			(req.Params.Ref.Type == "ref/resource" && req.Params.Ref.URI == lexiconURITemplate))
+
+	if !isWordArg {
+		return &mcp.CompleteResult{Completion: mcp.CompletionResultDetails{Values: []string{}}}, nil
+	}
+
+	prefix := strings.ToLower(strings.TrimSpace(req.Params.Argument.Value))
+	var values []string
+	for _, entry := range sampleLexicon {
+		if prefix == "" || strings.HasPrefix(strings.ToLower(entry.Word), prefix) {
+			values = append(values, entry.Word)
+		}
+	}
+	if values == nil {
+		values = []string{}
+	}
+
+	return &mcp.CompleteResult{
+		Completion: mcp.CompletionResultDetails{
+			Values: values,
+			Total:  len(values),
+		},
+	}, nil
+}
+
+func lexiconResourceHandler(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+	rawWord := strings.TrimPrefix(req.Params.URI, lexiconResourcePrefix)
+	word, err := url.PathUnescape(rawWord)
+	if err != nil {
+		return nil, fmt.Errorf("invalid lexicon resource URI %q: %w", req.Params.URI, err)
+	}
+	word = strings.ToLower(strings.TrimSpace(word))
+
+	for _, entry := range sampleLexicon {
+		if strings.EqualFold(entry.Word, word) {
+			data, err := json.MarshalIndent(entry, "", "  ")
+			if err != nil {
+				return nil, fmt.Errorf("marshaling lexicon entry %q: %w", word, err)
+			}
+			return &mcp.ReadResourceResult{
+				Contents: []*mcp.ResourceContents{
+					{
+						URI:      req.Params.URI,
+						MIMEType: "application/json",
+						Text:     string(data),
+					},
+				},
+			}, nil
+		}
+	}
+
+	return nil, mcp.ResourceNotFoundError(req.Params.URI)
 }
 
 // ── Tool Arguments & Handlers ───────────────────────────────────────────────
 
+// EchoArgs defines input parameters for the echo tool.
 type EchoArgs struct {
 	Message string `json:"message" jsonschema:"The text message to echo back"`
 }
 
+// EchoResult defines the structured output returned by the echo tool.
 type EchoResult struct {
 	Message   string `json:"message"`
 	Length    int    `json:"length"`
 	Timestamp string `json:"timestamp"`
 }
 
-func echoHandler(ctx context.Context, req *mcp.CallToolRequest, args EchoArgs) (*mcp.CallToolResult, *EchoResult, error) {
+func echoHandler(_ context.Context, _ *mcp.CallToolRequest, args EchoArgs) (*mcp.CallToolResult, *EchoResult, error) {
 	msg := strings.TrimSpace(args.Message)
 	if msg == "" {
 		return &mcp.CallToolResult{
@@ -162,11 +334,13 @@ func echoHandler(ctx context.Context, req *mcp.CallToolRequest, args EchoArgs) (
 	}, result, nil
 }
 
+// DictionaryLookupArgs defines input parameters for the dictionary_lookup tool.
 type DictionaryLookupArgs struct {
 	Query    string `json:"query" jsonschema:"The term or keyword to search for (e.g. 'star', 'wisdom')"`
 	Language string `json:"language,omitempty" jsonschema:"Optional language filter code (e.g. 'en', 'es', 'fr')"`
 }
 
+// DictionaryEntry represents a single term in the in-memory lexicon.
 type DictionaryEntry struct {
 	Word         string   `json:"word"`
 	Definition   string   `json:"definition"`
@@ -174,13 +348,13 @@ type DictionaryEntry struct {
 	Tags         []string `json:"tags"`
 }
 
+// DictionaryLookupResult defines the structured output returned by dictionary_lookup.
 type DictionaryLookupResult struct {
 	Query   string            `json:"query"`
 	Matches []DictionaryEntry `json:"matches"`
 	Total   int               `json:"total"`
 }
 
-// Sample in-memory lexicon database
 var sampleLexicon = []DictionaryEntry{
 	{Word: "star", Definition: "A luminous celestial body consisting of plasma.", PartOfSpeech: "noun", Tags: []string{"astronomy", "celestial"}},
 	{Word: "light", Definition: "Electromagnetic radiation that can be perceived by the human eye.", PartOfSpeech: "noun", Tags: []string{"physics", "optics"}},
@@ -189,7 +363,7 @@ var sampleLexicon = []DictionaryEntry{
 	{Word: "elven", Definition: "Relating to or characteristic of elves.", PartOfSpeech: "adjective", Tags: []string{"fantasy", "mythology"}},
 }
 
-func dictionaryLookupHandler(ctx context.Context, req *mcp.CallToolRequest, args DictionaryLookupArgs) (*mcp.CallToolResult, *DictionaryLookupResult, error) {
+func dictionaryLookupHandler(_ context.Context, _ *mcp.CallToolRequest, args DictionaryLookupArgs) (*mcp.CallToolResult, *DictionaryLookupResult, error) {
 	q := strings.ToLower(strings.TrimSpace(args.Query))
 	if q == "" {
 		return &mcp.CallToolResult{
@@ -234,6 +408,7 @@ func dictionaryLookupHandler(ctx context.Context, req *mcp.CallToolRequest, args
 	}, result, nil
 }
 
+// SystemInfoResult defines runtime diagnostic metadata returned by system_info.
 type SystemInfoResult struct {
 	OS            string  `json:"os"`
 	Architecture  string  `json:"architecture"`
@@ -242,7 +417,7 @@ type SystemInfoResult struct {
 	UptimeSeconds float64 `json:"uptime_seconds"`
 }
 
-func systemInfoHandler(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, *SystemInfoResult, error) {
+func systemInfoHandler(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, *SystemInfoResult, error) {
 	info := &SystemInfoResult{
 		OS:            runtime.GOOS,
 		Architecture:  runtime.GOARCH,
@@ -267,17 +442,19 @@ func systemInfoHandler(ctx context.Context, req *mcp.CallToolRequest, _ struct{}
 	}, info, nil
 }
 
+// AdminPurgeCacheArgs defines input parameters for the admin_purge_cache tool.
 type AdminPurgeCacheArgs struct {
 	Partition string `json:"partition,omitempty" jsonschema:"Optional cache partition to purge (e.g. 'lexicon', 'sessions', or 'all')"`
 }
 
+// AdminPurgeCacheResult defines the structured output returned by admin_purge_cache.
 type AdminPurgeCacheResult struct {
 	Partition string `json:"partition"`
 	Status    string `json:"status"`
 	PurgedAt  string `json:"purged_at"`
 }
 
-func adminPurgeCacheHandler(ctx context.Context, req *mcp.CallToolRequest, args AdminPurgeCacheArgs) (*mcp.CallToolResult, *AdminPurgeCacheResult, error) {
+func adminPurgeCacheHandler(_ context.Context, _ *mcp.CallToolRequest, args AdminPurgeCacheArgs) (*mcp.CallToolResult, *AdminPurgeCacheResult, error) {
 	partition := strings.TrimSpace(args.Partition)
 	if partition == "" {
 		partition = "all"

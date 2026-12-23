@@ -3,10 +3,11 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,110 +21,139 @@ var (
 	requireAuth = true
 )
 
+func newLogger() *slog.Logger {
+	opts := &slog.HandlerOptions{Level: slog.LevelInfo}
+	if strings.EqualFold(os.Getenv("LOG_FORMAT"), "json") {
+		return slog.New(slog.NewJSONHandler(os.Stderr, opts))
+	}
+	return slog.New(slog.NewTextHandler(os.Stderr, opts))
+}
+
+func buildHTTPMux(mcpServer *mcp.Server, authServer *AuthServer, enforceAuth bool, logger *slog.Logger) *http.ServeMux {
+	mcpMultiplexer := NewMcpMultiplexerHandler(func(_ *http.Request) *mcp.Server {
+		return mcpServer
+	}, logger)
+
+	mux := http.NewServeMux()
+
+	// Liveness & health check
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintln(w, "ok")
+	})
+
+	// OAuth 2.1 Metadata & Registration (RFC 9728, RFC 8414, RFC 7591, RFC 7636)
+	mux.HandleFunc(protectedResourcePath, authServer.HandleProtectedResourceMetadata)
+	mux.HandleFunc(protectedResourcePath+"/mcp", authServer.HandleProtectedResourceMetadata)
+	mux.HandleFunc(protectedResourcePath+"/sse", authServer.HandleProtectedResourceMetadata)
+	mux.HandleFunc(authServerMetadataPath, authServer.HandleAuthServerMetadata)
+	mux.HandleFunc("/api/oauth/register", authServer.HandleClientRegistration)
+	mux.HandleFunc("/authorize", authServer.HandleAuthorize)
+	mux.HandleFunc("/api/oauth/token", authServer.HandleTokenExchange)
+
+	// MCP Ingress endpoints (/mcp canonical, /sse legacy alias, /{$} exact root probe)
+	var mcpHandler http.Handler = mcpMultiplexer
+	if enforceAuth {
+		mcpHandler = authServer.RequireBearer(mcpHandler)
+	}
+	mcpHandler = http.NewCrossOriginProtection().Handler(mcpHandler)
+
+	mux.Handle("/mcp", mcpHandler)
+	mux.Handle("/sse", mcpHandler)
+	mux.Handle("/{$}", mcpHandler)
+
+	return mux
+}
+
 func main() {
 	if len(os.Args) > 1 && (os.Args[1] == "token" || os.Args[1] == "--help" || os.Args[1] == "-h") {
 		executeCLI()
 		return
 	}
 
+	logger := newLogger()
+
 	if envPort := os.Getenv("PORT"); envPort != "" {
 		port = envPort
 	}
 	if os.Getenv("DISABLE_AUTH") == "true" {
 		requireAuth = false
-		log.Println("⚠️  WARNING: Running with authentication DISABLED (DISABLE_AUTH=true). Do not expose to public ingress!")
+		logger.Warn("running with authentication DISABLED (DISABLE_AUTH=true); do not expose to public ingress")
 	}
 
-	// 1. Initialize MCP Server instance
-	mcpServer := NewMCPServer()
-
-	// 2. Initialize Ingress Multiplexer (Streamable HTTP + SSE)
-	mcpMultiplexer := NewMcpMultiplexerHandler(func(r *http.Request) *mcp.Server {
-		return mcpServer
-	})
-
-	// 3. Initialize OAuth 2.1 Authorization & Token Server
-	authServer := NewAuthServer(serverName)
-
-	// 4. Configure HTTP Router
-	mux := http.NewServeMux()
-
-	// Liveness & health check
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = fmt.Fprintln(w, "ok")
-	})
-
-	// OAuth 2.1 Metadata & Registration
-	mux.HandleFunc("/.well-known/oauth-protected-resource", authServer.HandleProtectedResourceMetadata)
-	mux.HandleFunc("/.well-known/oauth-authorization-server", authServer.HandleAuthServerMetadata)
-	mux.HandleFunc("/api/oauth/register", authServer.HandleClientRegistration)
-	mux.HandleFunc("/authorize", authServer.HandleAuthorize)
-	mux.HandleFunc("/api/oauth/token", authServer.HandleTokenExchange)
-
-	// MCP Ingress endpoint (/sse and exact root /)
-	securedMCPHandler := logMCPMethod(mcpMultiplexer)
-	if requireAuth {
-		securedMCPHandler = authServer.RequireBearer(securedMCPHandler)
-	}
-
-	mux.Handle("/sse", securedMCPHandler)
-	mux.Handle("/{$}", securedMCPHandler) // Exact root alias for base-URL probes
+	mcpServer := NewMCPServer(logger)
+	authServer := NewAuthServer(serverName, logger)
+	mux := buildHTTPMux(mcpServer, authServer, requireAuth, logger)
 
 	server := &http.Server{
-		Addr:         ":" + port,
-		Handler:      mux,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 60 * time.Second,
+		Addr:              ":" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
-	// Graceful shutdown handling
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 
 	go func() {
-		log.Printf("🚀 %s listening on http://localhost:%s", serverName, port)
-		log.Printf("   ├─ MCP Endpoint: http://localhost:%s/sse", port)
-		log.Printf("   ├─ OAuth Server: http://localhost:%s/.well-known/oauth-authorization-server", port)
-		log.Printf("   └─ Health Check: http://localhost:%s/healthz", port)
+		logger.Info("server listening",
+			"name", serverName,
+			"version", serverVersion,
+			"url", "http://localhost:"+port,
+			"mcp_endpoint", "http://localhost:"+port+"/mcp",
+			"sse_endpoint", "http://localhost:"+port+"/sse",
+			"oauth_metadata", "http://localhost:"+port+protectedResourcePath,
+			"healthz", "http://localhost:"+port+"/healthz",
+		)
 
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("Server failed to start: %v", err)
+			logger.Error("server failed to start", "error", err)
+			os.Exit(1)
 		}
 	}()
 
 	<-stop
-	log.Println("Shutting down server gracefully...")
+	logger.Info("shutting down server gracefully")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	if err := server.Shutdown(ctx); err != nil {
-		log.Fatalf("Server forced to shutdown: %v", err)
+		logger.Error("server forced to shutdown", "error", err)
+		os.Exit(1)
 	}
 
-	log.Println("Server exited cleanly.")
+	logger.Info("server exited cleanly")
 }
 
 func executeCLI() {
-	var rootCmd = &cobra.Command{
+	var extraScopes []string
+
+	rootCmd := &cobra.Command{
 		Use:   "mcp-server",
 		Short: "CLI helper for mcp-server-go-template",
 	}
 
-	var tokenCmd = &cobra.Command{
+	tokenCmd := &cobra.Command{
 		Use:   "token <user-id>",
 		Short: "Generate a stateless Bearer JWT for local testing",
 		Args:  cobra.ExactArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
-			authServer := NewAuthServer(serverName)
-			token, err := authServer.GenerateAccessToken(args[0], []string{"tools:read", "tools:execute"}, 24*time.Hour)
+		RunE: func(_ *cobra.Command, args []string) error {
+			authServer := NewAuthServer(serverName, newLogger())
+			scopes := []string{"tools:read", "tools:execute"}
+			scopes = append(scopes, extraScopes...)
+			token, err := authServer.GenerateAccessToken(args[0], scopes, 24*time.Hour)
 			if err != nil {
-				log.Fatalf("Failed to generate token: %v", err)
+				return fmt.Errorf("generating token: %w", err)
 			}
-			fmt.Printf("Generated 24-hour Bearer Token for %q:\n\n%s\n", args[0], token)
+			fmt.Printf("Generated 24-hour Bearer Token for %q (scopes: %s):\n\n%s\n",
+				args[0], strings.Join(scopes, " "), token)
+			return nil
 		},
 	}
+	tokenCmd.Flags().StringSliceVar(&extraScopes, "scope", nil, "Additional OAuth scopes to grant (e.g. admin:access)")
 
 	rootCmd.AddCommand(tokenCmd)
 	if err := rootCmd.Execute(); err != nil {

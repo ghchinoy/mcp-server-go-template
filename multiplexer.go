@@ -1,35 +1,51 @@
 package main
 
 import (
-	"bytes"
-	"encoding/json"
-	"io"
-	"log"
+	"context"
+	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+const defaultStreamKeepAlive = 25 * time.Second
+
 // McpMultiplexerHandler routes incoming HTTP requests to either the modern
-// Streamable HTTP transport (configured statelessly) or the legacy Server-Sent
-// Events (SSE) streaming transport.
+// Streamable HTTP transport (configured statelessly for MCP 2026-07-28 and
+// serverless cold-start resilience) or the legacy Server-Sent Events (SSE)
+// streaming transport during its 12-month deprecation window (SEP-2596).
 //
 // This dual-transport design allows a single server deployment to serve:
-//   - OpenCode, Cursor, and agy via Streamable HTTP (Stateless POST requests)
-//   - Claude Desktop and legacy clients via SSE (GET /sse stream connections)
-//   - Gemini Spark via dynamic DCR and Streamable HTTP
+//   - Modern MCP 2026-07-28 and 2025-xx clients (OpenCode, Cursor, Gemini Spark, agy) via Streamable HTTP
+//   - Legacy SSE clients via GET /sse streams and POST ?sessionId=... messages
 type McpMultiplexerHandler struct {
 	sseHandler        http.Handler
 	streamableHandler http.Handler
 }
 
-// NewMcpMultiplexerHandler initializes both MCP transport handlers.
-func NewMcpMultiplexerHandler(getServer func(*http.Request) *mcp.Server) *McpMultiplexerHandler {
+// NewMcpMultiplexerHandler initializes both MCP transport handlers with structured
+// slog observability, redacted OnRequestSummary hooks, and cancellation propagation.
+func NewMcpMultiplexerHandler(getServer func(*http.Request) *mcp.Server, logger *slog.Logger) *McpMultiplexerHandler {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
 	return &McpMultiplexerHandler{
 		sseHandler: mcp.NewSSEHandler(getServer, nil),
 		streamableHandler: mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{
-			Stateless: true,
+			Stateless:                    true,
+			Logger:                       logger,
+			PropagateRequestCancellation: true,
+			StreamKeepAlive:              defaultStreamKeepAlive,
+			OnRequestSummary: func(_ context.Context, summary mcp.StreamableHTTPRequestSummary) {
+				logger.Info("mcp request",
+					"method", summary.Method,
+					"is_notification", summary.IsNotification,
+					"is_response", summary.IsResponse,
+				)
+			},
 		}),
 	}
 }
@@ -41,56 +57,28 @@ func (h *McpMultiplexerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// 2. Check for sessionId in URL query parameters (case-insensitive).
+	// 2. Check for legacy SSE sessionId query parameter (case-insensitive).
 	hasSessionID := false
 	for k := range r.URL.Query() {
-		if strings.ToLower(k) == "sessionid" {
+		if strings.EqualFold(k, "sessionid") {
 			hasSessionID = true
 			break
 		}
 	}
 
 	// 3. Route to Streamable HTTP if:
-	//    - Mcp-Session-Id header is present (standard Streamable HTTP client session)
-	//    - HTTP DELETE method (Streamable HTTP session termination)
-	//    - HTTP POST without query sessionId (stateless JSON-RPC request transport)
-	if r.Header.Get("Mcp-Session-Id") != "" ||
+	//    - MCP-Protocol-Version header is present (SEP-2243 / 2026-07-28+)
+	//    - Mcp-Session-Id header is present (2025-xx Streamable HTTP client)
+	//    - HTTP DELETE method (session termination)
+	//    - HTTP POST without legacy query sessionId (stateless JSON-RPC transport)
+	if r.Header.Get("MCP-Protocol-Version") != "" ||
+		r.Header.Get("Mcp-Session-Id") != "" ||
 		r.Method == http.MethodDelete ||
 		(r.Method == http.MethodPost && !hasSessionID) {
 		h.streamableHandler.ServeHTTP(w, r)
 		return
 	}
 
-	// 4. Default fallback: Server-Sent Events (GET stream establishment or POST with query sessionId).
+	// 4. Default fallback: Legacy Server-Sent Events (GET stream or POST with query sessionId).
 	h.sseHandler.ServeHTTP(w, r)
-}
-
-// logMCPMethod is an HTTP middleware that peeks into incoming JSON-RPC POST bodies
-// to log the MCP method name (e.g. "initialize", "tools/list", "tools/call").
-func logMCPMethod(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.Body != nil {
-			bodyBytes, err := io.ReadAll(r.Body)
-			if err == nil {
-				r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
-
-				var rpcReq struct {
-					Method string          `json:"method"`
-					Params json.RawMessage `json:"params"`
-				}
-				if json.Unmarshal(bodyBytes, &rpcReq) == nil && rpcReq.Method != "" {
-					if rpcReq.Method == "tools/call" {
-						var callParams struct {
-							Name string `json:"name"`
-						}
-						_ = json.Unmarshal(rpcReq.Params, &callParams)
-						log.Printf("[MCP] tools/call: %s (from %s)", callParams.Name, r.RemoteAddr)
-					} else {
-						log.Printf("[MCP] %s (from %s)", rpcReq.Method, r.RemoteAddr)
-					}
-				}
-			}
-		}
-		next.ServeHTTP(w, r)
-	})
 }
