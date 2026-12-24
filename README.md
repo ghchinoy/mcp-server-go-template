@@ -75,9 +75,10 @@ make test
 ### Exposed Prompts & Argument Completions
 * **`guided-lookup`**: Guided dictionary analysis workflow with live prefix autocompletion via `ServerOptions.CompletionHandler`.
 
-### Exposed Resources & Resource Templates
-* **`template://stats`**: Live memory allocation and uptime metrics in JSON (`ttlMs: 0`, `cacheScope: "private"`).
+### Exposed Resources, Resource Templates & SEP-2640 Skills
+* **`template://stats`**: Live memory allocation and uptime metrics in JSON via `runtime/metrics` (`ttlMs: 0`, `cacheScope: "private"`).
 * **`lexicon://word/{word}`**: RFC 6570 URI resource template returning structured dictionary entries (`ttlMs: 300000`, `cacheScope: "public"`) with prefix autocompletion on `{word}`.
+* **`io.modelcontextprotocol/skills` (SEP-2640 via [`mcpkit/skills`](https://github.com/ghchinoy/mcpkit))**: Embeds `runtime_skills/dictionary-analyst/` (`SKILL.md` + `references/query-guide.md`) and serves `skills/list`, `skills/get`, `resources/directory/read`, and `skill://` `resources/read` with SHA-256 digests and byte sizes. Drop domain skills into `runtime_skills/<name>/SKILL.md` to publish them over MCP automatically.
 
 ---
 

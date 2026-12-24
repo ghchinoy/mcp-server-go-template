@@ -19,6 +19,7 @@ Import stateless transport, network security, observability, and authorization h
 - `github.com/ghchinoy/mcpkit/netsec`: `SafeHTTPClient()` SSRF dialer, `ParseTrustedProxyHops`, right-to-left `ClientIP(r, hops)`, bounded `IPRateLimiter` / `DefaultRateLimiters()`, and `MaxBodyBytes` middleware.
 - `github.com/ghchinoy/mcpkit/telemetry`: Cloud Logging JSON `slog` (`NewLogger`, `NewCloudLoggingLogger`), `RequestLogger` (`X-Cloud-Trace-Context` to `logging.googleapis.com/trace`), canonical `MCPTelemetryMiddleware` (`event="mcp_request_completed"`), and opt-in `ServerHooks` for OpenTelemetry.
 - `github.com/ghchinoy/mcpkit/authutil`: Generic `RequireScope[In, Out]` and `RequireScopeWithFallback`, SSRF-safe `FetchCIMD`, RFC 8252 `ValidateRedirectURI` / `IsValidRedirectURIFormat` / `ClientAllowsRedirectURI`, `RequestBaseURL`, and RFC 8707 `MatchesAnyResource`.
+- `github.com/ghchinoy/mcpkit/skills`: SEP-2640 (`io.modelcontextprotocol/skills`) Agent Skills adapter over `embed.FS` or `os.DirFS` (`ApplyCapabilities`, `Register`, `skills/list`, `skills/get`, `resources/directory/read`, and `skill://` `resources/read` with SHA-256 digests and verbatim YAML frontmatter). Drop runtime domain skills into `runtime_skills/<name>/SKILL.md` (distinct from this build-time scaffolder skill).
 
 Keep stateful persistence (in-memory maps, Firestore, PostgreSQL, Redis), OAuth consent flows, domain tools, prompts, resources, A2A executors, and CLI flags in `package main`.
 

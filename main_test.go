@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ghchinoy/mcpkit/netsec"
+	"github.com/ghchinoy/mcpkit/skills"
 	"github.com/ghchinoy/mcpkit/transport"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
@@ -569,6 +570,12 @@ func TestSetCacheablePolicy(t *testing.T) {
 			wantScope: "public",
 		},
 		{
+			name:      "skill resource is public and cached",
+			req:       &mcp.ReadResourceRequest{Params: &mcp.ReadResourceParams{URI: "skill://dictionary-analyst/SKILL.md"}},
+			wantTTL:   lexiconEntryCacheTTLMs,
+			wantScope: "public",
+		},
+		{
 			name:      "list requests are public and cached",
 			req:       &mcp.ListToolsRequest{Params: &mcp.ListToolsParams{}},
 			wantTTL:   listCacheTTLMs,
@@ -585,6 +592,87 @@ func TestSetCacheablePolicy(t *testing.T) {
 					tc.req, c.TTLMs, c.CacheScope, tc.wantTTL, tc.wantScope)
 			}
 		})
+	}
+}
+
+func TestMCPServer_SEP2640SkillsExtension(t *testing.T) {
+	logger := testLogger()
+	mcpServer := NewMCPServer(logger)
+	authServer := NewAuthServer("test-server", logger)
+	ts := httptest.NewServer(buildHTTPMux(mcpServer, authServer, false, logger))
+	defer ts.Close()
+
+	v26Meta := map[string]any{
+		"io.modelcontextprotocol/protocolVersion":    "2026-07-28",
+		"io.modelcontextprotocol/clientInfo":         map[string]any{"name": "skills-probe", "version": "1.0.0"},
+		"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+	}
+
+	callRPC := func(id int, method string, params map[string]any) map[string]any {
+		t.Helper()
+		params["_meta"] = v26Meta
+		raw, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  method,
+			"params":  params,
+		})
+		if err != nil {
+			t.Fatalf("json.Marshal(%s) failed: %v", method, err)
+		}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/mcp", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("http.NewRequestWithContext(%s) failed: %v", method, err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("MCP-Protocol-Version", "2026-07-28")
+		req.Header.Set("Mcp-Method", method)
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /mcp (%s) failed: %v", method, err)
+		}
+		defer resp.Body.Close()
+
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		jsonLine := string(bodyBytes)
+		for line := range strings.SplitSeq(jsonLine, "\n") {
+			if after, ok := strings.CutPrefix(line, "data: "); ok {
+				jsonLine = after
+				break
+			}
+		}
+		var out map[string]any
+		if err := json.Unmarshal([]byte(jsonLine), &out); err != nil {
+			t.Fatalf("unmarshal %s response (%q) failed: %v", method, string(bodyBytes), err)
+		}
+		res, ok := out["result"].(map[string]any)
+		if !ok {
+			t.Fatalf("RPC %s returned non-result payload: %v", method, out)
+		}
+		return res
+	}
+
+	disc := callRPC(1, "server/discover", map[string]any{})
+	exts := disc["capabilities"].(map[string]any)["extensions"].(map[string]any)
+	if _, ok := exts[skills.ExtensionID]; !ok {
+		t.Fatalf("server/discover missing extension %q: %v", skills.ExtensionID, exts)
+	}
+
+	listed := callRPC(2, "skills/list", map[string]any{})
+	skillList := listed["skills"].([]any)
+	if len(skillList) != 1 {
+		t.Fatalf("skills/list len = %d, want 1", len(skillList))
+	}
+	entry := skillList[0].(map[string]any)
+	if entry["uri"] != "skill://dictionary-analyst/SKILL.md" {
+		t.Errorf("skills/list[0].uri = %v, want %q", entry["uri"], "skill://dictionary-analyst/SKILL.md")
+	}
+
+	dirRes := callRPC(3, "resources/directory/read", map[string]any{"uri": "skill://dictionary-analyst/references"})
+	if len(dirRes["resources"].([]any)) != 1 {
+		t.Errorf("resources/directory/read(references) len = %d, want 1", len(dirRes["resources"].([]any)))
 	}
 }
 

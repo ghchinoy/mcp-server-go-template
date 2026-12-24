@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"embed"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -12,9 +13,13 @@ import (
 	"time"
 
 	"github.com/ghchinoy/mcpkit/authutil"
+	"github.com/ghchinoy/mcpkit/skills"
 	"github.com/ghchinoy/mcpkit/telemetry"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+//go:embed runtime_skills
+var runtimeSkillsFS embed.FS
 
 const (
 	serverVersion          = "2.2.0"
@@ -56,6 +61,15 @@ func NewMCPServerWithHooks(logger *slog.Logger, hooks *telemetry.ServerHooks) *m
 		},
 	}
 
+	skillOpts := &skills.Options{
+		Root:          "runtime_skills",
+		DirectoryRead: true,
+		CacheTTLMs:    lexiconEntryCacheTTLMs,
+		CacheScope:    "public",
+	}
+	caps := &mcp.ServerCapabilities{}
+	skills.ApplyCapabilities(caps, skillOpts)
+
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:        serverName,
 		Title:       "Go MCP Server Template",
@@ -66,7 +80,7 @@ func NewMCPServerWithHooks(logger *slog.Logger, hooks *telemetry.ServerHooks) *m
 	}, &mcp.ServerOptions{
 		Instructions: "You are connected to a production-grade Go MCP Server supporting MCP 2026-07-28. " +
 			"Use the provided tools to search dictionary definitions, query system diagnostics, or echo payloads, " +
-			"and read lexicon://word/{word} resources for direct vocabulary lookups.",
+			"read lexicon://word/{word} resources for direct vocabulary lookups, and discover workflow skills via skills/list.",
 		Logger:      logger,
 		SchemaCache: sharedSchemas,
 		// KeepAlive and KeepAliveFailureThreshold are intentionally omitted:
@@ -78,10 +92,14 @@ func NewMCPServerWithHooks(logger *slog.Logger, hooks *telemetry.ServerHooks) *m
 		//
 		// Explicitly omit the deprecated MCP logging capability (SEP-2577);
 		// tools, prompts, resources, and completions are inferred from registrations.
-		Capabilities:      &mcp.ServerCapabilities{},
+		Capabilities:      caps,
 		CompletionHandler: completionHandler,
 		SetCacheable:      setCacheablePolicy,
 	})
+
+	if _, err := skills.Register(server, runtimeSkillsFS, skillOpts); err != nil {
+		logger.Error("failed to register embedded SEP-2640 runtime skills", "error", err)
+	}
 
 	server.AddReceivingMiddleware(telemetry.MCPTelemetryMiddleware(logger))
 	if hooks != nil && hooks.MCPMiddleware != nil {
@@ -248,7 +266,7 @@ func setCacheablePolicy(_ context.Context, req mcp.Request, cacheable *mcp.Cache
 			cacheable.CacheScope = "private"
 			return
 		}
-		if strings.HasPrefix(params.URI, lexiconResourcePrefix) {
+		if strings.HasPrefix(params.URI, lexiconResourcePrefix) || skills.IsSkillResourceURI(params.URI) {
 			cacheable.TTLMs = lexiconEntryCacheTTLMs
 			cacheable.CacheScope = "public"
 			return
