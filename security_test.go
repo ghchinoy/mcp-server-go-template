@@ -8,122 +8,67 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ghchinoy/mcpkit/netsec"
+	"github.com/ghchinoy/mcpkit/telemetry"
 )
 
-func TestClientIPWithHops(t *testing.T) {
-	cases := []struct {
-		name       string
-		hops       int
-		xff        string
-		remoteAddr string
-		want       string
-	}{
-		{
-			name:       "hops=0 ignores spoofed X-Forwarded-For",
-			hops:       0,
-			xff:        "1.2.3.4, 5.6.7.8",
-			remoteAddr: "198.51.100.7:12345",
-			want:       "198.51.100.7",
-		},
-		{
-			name:       "hops=1 picks rightmost XFF entry",
-			hops:       1,
-			xff:        "1.2.3.4, 198.51.100.99",
-			remoteAddr: "10.0.0.1:443",
-			want:       "198.51.100.99",
-		},
-		{
-			name:       "hops=2 picks second from right",
-			hops:       2,
-			xff:        "9.9.9.9, 198.51.100.55, 10.0.0.2",
-			remoteAddr: "10.0.0.1:443",
-			want:       "198.51.100.55",
-		},
-		{
-			name:       "invalid XFF entry falls back to RemoteAddr",
-			hops:       1,
-			xff:        "not-an-ip",
-			remoteAddr: "203.0.113.4:8080",
-			want:       "203.0.113.4",
-		},
-	}
+func TestHTTPMux_DCRRateLimitEmitsTraceCorrelatedWarning(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "demo-proj")
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
-			req.RemoteAddr = tc.remoteAddr
-			if tc.xff != "" {
-				req.Header.Set("X-Forwarded-For", tc.xff)
-			}
-			if got := clientIPWithHops(req, tc.hops); got != tc.want {
-				t.Errorf("clientIPWithHops(hops=%d, xff=%q, remote=%q) = %q, want %q", tc.hops, tc.xff, tc.remoteAddr, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestIPRateLimiter_BurstRefillAndEviction(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
-	limiter := newIPRateLimiter(1.0, 2, 2)
-	limiter.now = func() time.Time { return now }
-
-	if !limiter.allow("198.51.100.1") || !limiter.allow("198.51.100.1") {
-		t.Fatal("allow(198.51.100.1) rejected within initial burst of 2")
-	}
-	if limiter.allow("198.51.100.1") {
-		t.Errorf("allow(198.51.100.1) succeeded after exhausting burst of 2, want false")
-	}
-
-	// Refill 1 token after 1 second.
-	now = now.Add(time.Second)
-	if !limiter.allow("198.51.100.1") {
-		t.Errorf("allow(198.51.100.1) rejected after 1s refill, want true")
-	}
-
-	// Capacity eviction: maxEntries=2 must stay bounded under distinct IPs.
-	limiter.allow("198.51.100.2")
-	limiter.allow("198.51.100.3")
-	if got := len(limiter.buckets); got > 2 {
-		t.Errorf("ipRateLimiter bucket count = %d, want <= 2", got)
-	}
-}
-
-func TestIPRateLimiter_HTTP429AndStructuredEvent(t *testing.T) {
 	var out syncBuffer
-	prev := slog.Default()
-	slog.SetDefault(newCloudLoggingLogger(&out, slog.LevelInfo))
-	t.Cleanup(func() { slog.SetDefault(prev) })
+	logger := telemetry.NewCloudLoggingLogger(&out, slog.LevelInfo)
+	mcpServer := NewMCPServer(logger)
+	authServer := NewAuthServer("test-server", logger)
+	authServer.SetTrustedProxyHops(1)
 
-	limiter := newIPRateLimiter(0.001, 1, 16)
-	handler := limiter.wrap("dcr", 60, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusCreated)
-	}))
+	limiters := &netsec.RateLimiters{
+		DCR:   netsec.NewIPRateLimiter(0.001, 1, 16),
+		OAuth: netsec.NewIPRateLimiter(1.0, 15, 16),
+		MCP:   netsec.NewIPRateLimiter(20.0, 100, 16),
+	}
+	mux := buildHTTPMuxWithOptions(mcpServer, authServer, true, logger, limiters, nil, 1)
 
-	req1 := httptest.NewRequest(http.MethodPost, "/api/oauth/register", strings.NewReader(`{}`))
-	req1.RemoteAddr = "198.51.100.42:1000"
+	body := `{"redirect_uris":["http://127.0.0.1:8080/callback"],"client_name":"Test"}`
+	req1 := httptest.NewRequest(http.MethodPost, "/api/oauth/register", strings.NewReader(body))
+	req1.Header.Set("X-Forwarded-For", "1.1.1.1, 198.51.100.42")
 	rec1 := httptest.NewRecorder()
-	handler.ServeHTTP(rec1, req1)
+	mux.ServeHTTP(rec1, req1)
 	if rec1.Code != http.StatusCreated {
-		t.Fatalf("first request status = %d, want 201", rec1.Code)
+		t.Fatalf("buildHTTPMuxWithOptions first DCR status = %d, want 201", rec1.Code)
 	}
 
-	req2 := httptest.NewRequest(http.MethodPost, "/api/oauth/register", strings.NewReader(`{}`))
-	req2.RemoteAddr = "198.51.100.42:1001"
+	req2 := httptest.NewRequest(http.MethodPost, "/api/oauth/register", strings.NewReader(body))
+	req2.Header.Set("X-Forwarded-For", "9.9.9.9, 198.51.100.42")
+	req2.Header.Set("X-Cloud-Trace-Context", "105445AA7843BC8BF206B12000100000/123;o=1")
 	rec2 := httptest.NewRecorder()
-	handler.ServeHTTP(rec2, req2)
+	mux.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusTooManyRequests {
-		t.Fatalf("second request status = %d, want 429", rec2.Code)
+		t.Fatalf("buildHTTPMuxWithOptions second DCR status = %d, want 429", rec2.Code)
 	}
 	if got := rec2.Header().Get("Retry-After"); got != "60" {
-		t.Errorf("Retry-After = %q, want %q", got, "60")
+		t.Errorf("buildHTTPMuxWithOptions DCR Retry-After = %q, want %q", got, "60")
 	}
 
-	var rec map[string]any
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &rec); err != nil {
-		t.Fatalf("json.Unmarshal(%q) failed: %v", out.String(), err)
+	foundRateLimited := false
+	for line := range strings.SplitSeq(strings.TrimSpace(out.String()), "\n") {
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) != nil {
+			continue
+		}
+		if rec["event"] == "rate_limited" {
+			foundRateLimited = true
+			if rec["severity"] != "WARNING" || rec["bucket"] != "dcr" || rec["remoteIP"] != "198.51.100.42" {
+				t.Errorf("buildHTTPMuxWithOptions rate_limited log = %v, want WARNING/dcr/198.51.100.42", rec)
+			}
+			wantTrace := "projects/demo-proj/traces/105445aa7843bc8bf206b12000100000"
+			if rec["logging.googleapis.com/trace"] != wantTrace {
+				t.Errorf("buildHTTPMuxWithOptions rate_limited trace = %v, want %q", rec["logging.googleapis.com/trace"], wantTrace)
+			}
+		}
 	}
-	if rec["severity"] != "WARNING" || rec["event"] != "rate_limited" || rec["bucket"] != "dcr" {
-		t.Errorf("rate_limited log = %v, want severity=WARNING event=rate_limited bucket=dcr", rec)
+	if !foundRateLimited {
+		t.Errorf("buildHTTPMuxWithOptions missing rate_limited event in logs:\n%s", out.String())
 	}
 }
 

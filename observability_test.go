@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ghchinoy/mcpkit/netsec"
+	"github.com/ghchinoy/mcpkit/telemetry"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -32,82 +34,12 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-func TestCloudLoggingLogger_Formatting(t *testing.T) {
-	var out syncBuffer
-	logger := newCloudLoggingLogger(&out, slog.LevelDebug)
-	logger.Warn("test warning", "event", "rate_limited", "bucket", "dcr")
-
-	var rec map[string]any
-	if err := json.Unmarshal([]byte(out.String()), &rec); err != nil {
-		t.Fatalf("json.Unmarshal(%q) failed: %v", out.String(), err)
-	}
-	if rec["severity"] != "WARNING" {
-		t.Errorf("cloud logging severity = %v, want %q", rec["severity"], "WARNING")
-	}
-	if rec["message"] != "test warning" {
-		t.Errorf("cloud logging message = %v, want %q", rec["message"], "test warning")
-	}
-	if rec["event"] != "rate_limited" {
-		t.Errorf("cloud logging event = %v, want %q", rec["event"], "rate_limited")
-	}
-}
-
-func TestRequestLogger_CloudTraceCorrelation(t *testing.T) {
-	t.Setenv("GOOGLE_CLOUD_PROJECT", "demo-proj")
-
-	cases := []struct {
-		name      string
-		header    string
-		wantTrace string
-	}{
-		{
-			name:      "valid trace header normalized to lowercase",
-			header:    "105445AA7843BC8BF206B12000100000/12345;o=1",
-			wantTrace: "projects/demo-proj/traces/105445aa7843bc8bf206b12000100000",
-		},
-		{
-			name:      "all-zero trace id ignored",
-			header:    "00000000000000000000000000000000/1",
-			wantTrace: "",
-		},
-		{
-			name:      "malformed trace header ignored",
-			header:    "not-a-valid-trace-id/1",
-			wantTrace: "",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var out syncBuffer
-			base := newCloudLoggingLogger(&out, slog.LevelInfo)
-			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
-			req.RemoteAddr = "203.0.113.10:54321"
-			req.Header.Set("X-Cloud-Trace-Context", tc.header)
-
-			requestLoggerWithBase(base, req).Info("hello")
-
-			var rec map[string]any
-			if err := json.Unmarshal([]byte(out.String()), &rec); err != nil {
-				t.Fatalf("json.Unmarshal(%q) failed: %v", out.String(), err)
-			}
-			got, _ := rec["logging.googleapis.com/trace"].(string)
-			if got != tc.wantTrace {
-				t.Errorf("requestLogger(%q) trace = %q, want %q", tc.header, got, tc.wantTrace)
-			}
-			if rec["remoteIP"] != "203.0.113.10" {
-				t.Errorf("requestLogger(%q) remoteIP = %v, want %q", tc.header, rec["remoteIP"], "203.0.113.10")
-			}
-		})
-	}
-}
-
 func TestMCPTelemetryMiddleware_EmitsCanonicalEvent(t *testing.T) {
 	var out syncBuffer
-	logger := newCloudLoggingLogger(&out, slog.LevelInfo)
+	logger := telemetry.NewCloudLoggingLogger(&out, slog.LevelInfo)
 
 	hookCalled := false
-	hooks := &ServerHooks{
+	hooks := &telemetry.ServerHooks{
 		MCPMiddleware: func(next mcp.MethodHandler) mcp.MethodHandler {
 			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 				hookCalled = true
@@ -118,7 +50,7 @@ func TestMCPTelemetryMiddleware_EmitsCanonicalEvent(t *testing.T) {
 
 	mcpServer := NewMCPServerWithHooks(logger, hooks)
 	authServer := NewAuthServer("test-server", logger)
-	ts := httptest.NewServer(buildHTTPMuxWithOptions(mcpServer, authServer, true, logger, defaultRateLimiters(), hooks))
+	ts := httptest.NewServer(buildHTTPMuxWithOptions(mcpServer, authServer, true, logger, netsec.DefaultRateLimiters(), hooks, 0))
 	defer ts.Close()
 
 	token, err := authServer.GenerateAccessToken("alice@example.com", []string{"tools:read", "tools:execute"}, time.Hour)
@@ -127,15 +59,15 @@ func TestMCPTelemetryMiddleware_EmitsCanonicalEvent(t *testing.T) {
 	}
 
 	ctx := t.Context()
-	transport := &mcp.StreamableClientTransport{
+	clientTransport := &mcp.StreamableClientTransport{
 		Endpoint:             ts.URL + "/mcp",
 		DisableStandaloneSSE: true,
 		HTTPClient:           &http.Client{Transport: &bearerRoundTripper{token: token}},
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "telemetry-test", Version: "1.0.0"}, nil)
-	cs, err := client.Connect(ctx, transport, nil)
+	cs, err := client.Connect(ctx, clientTransport, nil)
 	if err != nil {
-		t.Fatalf("client.Connect(%q) failed: %v", transport.Endpoint, err)
+		t.Fatalf("client.Connect(%q) failed: %v", clientTransport.Endpoint, err)
 	}
 	defer cs.Close()
 
@@ -164,8 +96,8 @@ func TestMCPTelemetryMiddleware_EmitsCanonicalEvent(t *testing.T) {
 			if rec["sub"] != "alice@example.com" {
 				t.Errorf("mcp_request_completed sub = %v, want %q", rec["sub"], "alice@example.com")
 			}
-			if rec["transport"] != transportStreamableHTTP {
-				t.Errorf("mcp_request_completed transport = %v, want %q", rec["transport"], transportStreamableHTTP)
+			if rec["transport"] != telemetry.TransportStreamableHTTP {
+				t.Errorf("mcp_request_completed transport = %v, want %q", rec["transport"], telemetry.TransportStreamableHTTP)
 			}
 			if rec["is_error"] != false {
 				t.Errorf("mcp_request_completed is_error = %v, want false", rec["is_error"])
@@ -189,7 +121,7 @@ func TestHTTPServer_ZeroWriteTimeoutAndStatelessKeepAliveSafe(t *testing.T) {
 	// Verify stateless subscriptions/listen does not trigger server->client ping
 	// failures ("stateless servers cannot make requests").
 	var logBuf syncBuffer
-	logger := newCloudLoggingLogger(&logBuf, slog.LevelDebug)
+	logger := telemetry.NewCloudLoggingLogger(&logBuf, slog.LevelDebug)
 	mcpServer := NewMCPServer(logger)
 	authServer := NewAuthServer("test-server", logger)
 	ts := httptest.NewServer(buildHTTPMux(mcpServer, authServer, false, logger))

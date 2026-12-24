@@ -55,7 +55,7 @@ Incoming Client Request (Cursor / OpenCode / Claude / Spark / agy)
 
 ## 2. Dual-Transport Multiplexing
 
-`McpMultiplexerHandler` combines `mcp.NewStreamableHTTPHandler` and `mcp.NewSSEHandler` across `/mcp`, `/sse`, and `/{$}`:
+`transport.Multiplexer` (from [`github.com/ghchinoy/mcpkit/transport`](https://github.com/ghchinoy/mcpkit)) combines `mcp.NewStreamableHTTPHandler` and `mcp.NewSSEHandler` across `/mcp`, `/sse`, and `/{$}`:
 
 1. `GET` with `X-Mcp-Force-Sse: true` &rarr; Routes to `SSEHandler` (restricted to `GET` so Streamable-HTTP clients sending the header on bare `POST` handshakes are never misrouted).
 2. `MCP-Protocol-Version` header (SEP-2243), `Mcp-Session-Id` header, or `DELETE` method &rarr; Routes to `StreamableHTTPHandler`.
@@ -66,7 +66,7 @@ Incoming Client Request (Cursor / OpenCode / Claude / Spark / agy)
 
 ## 3. Stateless Serverless Execution & Caching
 
-Configuring `StreamableHTTPOptions` in `multiplexer.go` eliminates session fragility on Cloud Run, AWS ECS, and Fly.io:
+Configuring `StreamableHTTPOptions` via [`github.com/ghchinoy/mcpkit/transport`](https://github.com/ghchinoy/mcpkit) eliminates session fragility on Cloud Run, AWS ECS, and Fly.io:
 
 - `Stateless: true`: Treats every POST request as an independent, atomic execution unit with zero in-memory session state.
 - `PropagateRequestCancellation: true`: Cancels in-flight Go tool contexts when a client disconnects under MCP `2026-07-28`.
@@ -84,7 +84,7 @@ The server acts as both an **OAuth 2.1 Resource Server** (using `go-sdk/auth` an
 - **RFC 8414 & RFC 9207:** `/.well-known/oauth-authorization-server` advertises endpoints and `/authorize` includes `iss` on redirects.
 - **RFC 7591 & Live CIMD:** `POST /api/oauth/register` handles public Dynamic Client Registration, while HTTPS `client_id` URLs resolve live through `SafeHTTPClient()` with strict `redirect_uri` verification.
 - **RFC 7636 & RFC 8707:** Enforces mandatory PKCE `S256` on `/api/oauth/token` and validates `aud` resource claims via `oauthex.MatchesResource`.
-- **SSRF Defense:** `SafeHTTPClient()` blocks loopback, RFC 1918 private, link-local, multicast, and unspecified IP addresses in `DialContext`, allows HTTPS-only redirects, and caps metadata payloads at 64 KiB.
+- **SSRF Defense:** `netsec.SafeHTTPClient()` (from [`github.com/ghchinoy/mcpkit/netsec`](https://github.com/ghchinoy/mcpkit)) blocks loopback, RFC 1918 private, link-local, multicast, and unspecified IP addresses in `DialContext`, allows HTTPS-only redirects, and caps metadata payloads at 64 KiB.
 
 ---
 

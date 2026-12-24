@@ -14,7 +14,7 @@
 
 ## 1. Structured Event Schema & Trace Correlation
 
-`observability.go` maps `slog` keys for native Cloud Logging ingestion (`severity` with `WARN` mapped to `WARNING`, and `message`) and enriches every request logger via `requestLogger(r)` with:
+[`github.com/ghchinoy/mcpkit/telemetry`](https://github.com/ghchinoy/mcpkit) maps `slog` keys for native Cloud Logging ingestion (`severity` with `WARN` mapped to `WARNING`, and `message`) and enriches every request logger via `telemetry.RequestLogger(r, ...)` with:
 
 * `remoteIP`: Extracted right-to-left using `TRUSTED_PROXY_HOPS` (`1` on Cloud Run behind Google Front End).
 * `path`: HTTP request path (`/mcp`, `/sse`, `/api/oauth/token`, `/api/oauth/register`).

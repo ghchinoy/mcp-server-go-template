@@ -3,6 +3,7 @@ module github.com/ghchinoy/mcp-server-go-template
 go 1.27.5
 
 require (
+	github.com/ghchinoy/mcpkit v0.1.0
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/uuid v1.6.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1

@@ -45,8 +45,8 @@ with open('README.md') as f:
 
 ## ⚙️ Engineering Invariants
 
-1. **Stateless Serverless Mode:** Keep `Stateless: true` enabled in `StreamableHTTPOptions` in `multiplexer.go`. Do not introduce stateful in-memory session dependencies into the Streamable HTTP POST handler.
-2. **Zero-Trust SSRF Defense:** Outbound client metadata resolution requests must pass through `SafeHTTPClient()` to block private and loopback IP connections.
+1. **Stateless Serverless Mode:** Keep `Stateless: true` enabled via `github.com/ghchinoy/mcpkit/transport` (`transport.NewMultiplexer`). Do not introduce stateful in-memory session dependencies into the Streamable HTTP POST handler.
+2. **Zero-Trust SSRF Defense:** Outbound client metadata resolution requests must pass through `netsec.SafeHTTPClient()` (from `github.com/ghchinoy/mcpkit/netsec`) to block private and loopback IP connections.
 3. **Dual-Emit Outputs:** Tool handlers should return human-readable Markdown text (`Content`) and typed structs (`StructuredContent`).
 4. **Verification Gates:**
    * Run Go test suite: `go test -v ./...`

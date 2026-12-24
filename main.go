@@ -11,6 +11,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ghchinoy/mcpkit/netsec"
+	"github.com/ghchinoy/mcpkit/telemetry"
+	"github.com/ghchinoy/mcpkit/transport"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 )
@@ -22,7 +25,7 @@ var (
 )
 
 func buildHTTPMux(mcpServer *mcp.Server, authServer *AuthServer, enforceAuth bool, logger *slog.Logger) *http.ServeMux {
-	return buildHTTPMuxWithOptions(mcpServer, authServer, enforceAuth, logger, defaultRateLimiters(), nil)
+	return buildHTTPMuxWithOptions(mcpServer, authServer, enforceAuth, logger, netsec.DefaultRateLimiters(), nil, 0)
 }
 
 func buildHTTPMuxWithOptions(
@@ -30,16 +33,37 @@ func buildHTTPMuxWithOptions(
 	authServer *AuthServer,
 	enforceAuth bool,
 	logger *slog.Logger,
-	limiters *rateLimiters,
-	hooks *ServerHooks,
+	limiters *netsec.RateLimiters,
+	hooks *telemetry.ServerHooks,
+	trustedProxyHops int,
 ) *http.ServeMux {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	if limiters == nil {
-		limiters = defaultRateLimiters()
+		limiters = netsec.DefaultRateLimiters()
 	}
 
-	mcpMultiplexer := NewMcpMultiplexerHandler(func(_ *http.Request) *mcp.Server {
-		return mcpServer
-	}, logger)
+	mcpMultiplexer := transport.NewMultiplexer(
+		func(_ *http.Request) *mcp.Server { return mcpServer },
+		&transport.MultiplexerOptions{
+			Logger:           logger,
+			TrustedProxyHops: trustedProxyHops,
+		},
+	)
+
+	rateLimitOpts := []netsec.RateLimitOption{
+		netsec.WithTrustedProxyHops(trustedProxyHops),
+		netsec.WithOnRateLimited(func(r *http.Request, bucket, _ string) {
+			telemetry.RequestLogger(r,
+				telemetry.WithBaseLogger(logger),
+				telemetry.WithTrustedProxyHops(trustedProxyHops),
+			).Warn("rate limit exceeded",
+				"event", "rate_limited",
+				"bucket", bucket,
+			)
+		}),
+	}
 
 	mux := http.NewServeMux()
 
@@ -54,17 +78,33 @@ func buildHTTPMuxWithOptions(
 	mux.HandleFunc(protectedResourcePath+"/mcp", authServer.HandleProtectedResourceMetadata)
 	mux.HandleFunc(protectedResourcePath+"/sse", authServer.HandleProtectedResourceMetadata)
 	mux.HandleFunc(authServerMetadataPath, authServer.HandleAuthServerMetadata)
-	mux.Handle("/api/oauth/register", limiters.dcr.wrap("dcr", 60, limitRequestBody(maxOAuthRequestBodyBytes, http.HandlerFunc(authServer.HandleClientRegistration))))
-	mux.Handle("/authorize", limiters.oauth.wrap("oauth", 5, http.HandlerFunc(authServer.HandleAuthorize)))
-	mux.Handle("/api/oauth/token", limiters.oauth.wrap("oauth", 5, limitRequestBody(maxOAuthRequestBodyBytes, http.HandlerFunc(authServer.HandleTokenExchange))))
+	mux.Handle("/api/oauth/register",
+		limiters.DCR.Middleware("dcr", 60, rateLimitOpts...)(
+			netsec.MaxBodyBytes(netsec.DefaultMaxOAuthRequestBodyBytes)(
+				http.HandlerFunc(authServer.HandleClientRegistration),
+			),
+		),
+	)
+	mux.Handle("/authorize",
+		limiters.OAuth.Middleware("oauth", 5, rateLimitOpts...)(
+			http.HandlerFunc(authServer.HandleAuthorize),
+		),
+	)
+	mux.Handle("/api/oauth/token",
+		limiters.OAuth.Middleware("oauth", 5, rateLimitOpts...)(
+			netsec.MaxBodyBytes(netsec.DefaultMaxOAuthRequestBodyBytes)(
+				http.HandlerFunc(authServer.HandleTokenExchange),
+			),
+		),
+	)
 
 	// MCP Ingress endpoints (/mcp canonical, /sse legacy alias, /{$} exact root probe)
 	var mcpHandler http.Handler = mcpMultiplexer
 	if enforceAuth {
 		mcpHandler = authServer.RequireBearer(mcpHandler)
 	}
-	mcpHandler = limitRequestBody(maxMCPRequestBodyBytes, mcpHandler)
-	mcpHandler = limiters.mcp.wrap("mcp", 5, mcpHandler)
+	mcpHandler = netsec.MaxBodyBytes(netsec.DefaultMaxMCPRequestBodyBytes)(mcpHandler)
+	mcpHandler = limiters.MCP.Middleware("mcp", 5, rateLimitOpts...)(mcpHandler)
 	mcpHandler = http.NewCrossOriginProtection().Handler(mcpHandler)
 	if hooks != nil && hooks.HTTPMiddleware != nil {
 		mcpHandler = hooks.HTTPMiddleware(mcpHandler)
@@ -78,18 +118,7 @@ func buildHTTPMuxWithOptions(
 }
 
 func newHTTPServer(addr string, handler http.Handler) *http.Server {
-	// WriteTimeout MUST remain 0 on dual-transport MCP servers: long-lived
-	// MCP 2026-07-28 subscriptions/listen streams and legacy GET /sse streams
-	// stay open past 60s. Per-request context cancellation
-	// (PropagateRequestCancellation) and StreamKeepAlive govern stream lifetimes.
-	return &http.Server{
-		Addr:              addr,
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      0,
-		IdleTimeout:       120 * time.Second,
-	}
+	return transport.NewHTTPServer(addr, handler)
 }
 
 func main() {
@@ -98,15 +127,14 @@ func main() {
 		return
 	}
 
-	logger := newLogger()
+	logger := telemetry.NewLogger()
 	slog.SetDefault(logger)
 
-	hops, err := parseTrustedProxyHops(os.Getenv("TRUSTED_PROXY_HOPS"))
+	hops, err := netsec.ParseTrustedProxyHops(os.Getenv("TRUSTED_PROXY_HOPS"))
 	if err != nil {
 		logger.Error("invalid configuration", "error", err)
 		os.Exit(1)
 	}
-	setTrustedProxyHops(hops)
 
 	if envPort := os.Getenv("PORT"); envPort != "" {
 		port = envPort
@@ -118,7 +146,8 @@ func main() {
 
 	mcpServer := NewMCPServer(logger)
 	authServer := NewAuthServer(serverName, logger)
-	mux := buildHTTPMux(mcpServer, authServer, requireAuth, logger)
+	authServer.SetTrustedProxyHops(hops)
+	mux := buildHTTPMuxWithOptions(mcpServer, authServer, requireAuth, logger, netsec.DefaultRateLimiters(), nil, hops)
 	server := newHTTPServer(":"+port, mux)
 
 	stop := make(chan os.Signal, 1)
@@ -169,7 +198,7 @@ func executeCLI() {
 		Short: "Generate a stateless Bearer JWT for local testing",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			authServer := NewAuthServer(serverName, newLogger())
+			authServer := NewAuthServer(serverName, telemetry.NewLogger())
 			scopes := []string{"tools:read", "tools:execute"}
 			scopes = append(scopes, extraScopes...)
 			token, err := authServer.GenerateAccessToken(args[0], scopes, 24*time.Hour)

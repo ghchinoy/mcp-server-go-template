@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ghchinoy/mcpkit/netsec"
+	"github.com/ghchinoy/mcpkit/transport"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 )
@@ -149,41 +151,34 @@ func TestMCPServer_StreamableHTTP(t *testing.T) {
 }
 
 func TestMultiplexer_ForceSSEHeaderGETOnly(t *testing.T) {
-	var sseCalls, streamableCalls int
-	mux := &McpMultiplexerHandler{
-		sseHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			sseCalls++
-			w.WriteHeader(http.StatusOK)
-		}),
-		streamableHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			streamableCalls++
-			w.WriteHeader(http.StatusOK)
-		}),
-	}
+	logger := testLogger()
+	mcpServer := NewMCPServer(logger)
+	mux := transport.NewMultiplexer(
+		func(_ *http.Request) *mcp.Server { return mcpServer },
+		&transport.MultiplexerOptions{Logger: logger},
+	)
 
-	// GET with X-Mcp-Force-Sse routes to legacy SSE.
-	getReq := httptest.NewRequest(http.MethodGet, "/sse", nil)
-	getReq.Header.Set("X-Mcp-Force-Sse", "true")
-	mux.ServeHTTP(httptest.NewRecorder(), getReq)
-	if sseCalls != 1 || streamableCalls != 0 {
-		t.Errorf("ServeHTTP(GET /sse, X-Mcp-Force-Sse=true) routed sse=%d streamable=%d, want 1 and 0", sseCalls, streamableCalls)
-	}
-
-	// POST with X-Mcp-Force-Sse and no query sessionId routes to Streamable HTTP.
-	postReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	// POST with X-Mcp-Force-Sse and no query sessionId routes to Streamable HTTP
+	// (legacy SSEHandler rejects POST without ?sessionid=... with 400).
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"probe","version":"1.0"}}}`
+	postReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(initBody))
+	postReq.Header.Set("Content-Type", "application/json")
+	postReq.Header.Set("Accept", "application/json, text/event-stream")
 	postReq.Header.Set("X-Mcp-Force-Sse", "true")
-	mux.ServeHTTP(httptest.NewRecorder(), postReq)
-	if sseCalls != 1 || streamableCalls != 1 {
-		t.Errorf("ServeHTTP(POST /mcp, X-Mcp-Force-Sse=true) routed sse=%d streamable=%d, want 1 and 1", sseCalls, streamableCalls)
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, postReq)
+	if rr.Code != http.StatusOK {
+		t.Errorf("ServeHTTP(POST /mcp, X-Mcp-Force-Sse=true) status = %d, want 200 (body: %s)", rr.Code, rr.Body.String())
 	}
 }
 
 func TestMCPServer_LegacySSE(t *testing.T) {
 	logger := testLogger()
 	mcpServer := NewMCPServer(logger)
-	multiplexer := NewMcpMultiplexerHandler(func(_ *http.Request) *mcp.Server {
-		return mcpServer
-	}, logger)
+	multiplexer := transport.NewMultiplexer(
+		func(_ *http.Request) *mcp.Server { return mcpServer },
+		&transport.MultiplexerOptions{Logger: logger},
+	)
 
 	ts := httptest.NewServer(multiplexer)
 	defer ts.Close()
@@ -488,7 +483,7 @@ func TestSafeHTTPClient_BlocksLoopback(t *testing.T) {
 	}))
 	defer target.Close()
 
-	client := SafeHTTPClient()
+	client := netsec.SafeHTTPClient()
 	_, err := client.Get(target.URL)
 	if err == nil {
 		t.Fatalf("SafeHTTPClient.Get(%q) succeeded, want SSRF loopback block error", target.URL)

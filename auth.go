@@ -5,11 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,24 +14,31 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ghchinoy/mcpkit/authutil"
+	"github.com/ghchinoy/mcpkit/netsec"
+	"github.com/ghchinoy/mcpkit/telemetry"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	sdkauth "github.com/modelcontextprotocol/go-sdk/auth"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 )
 
 const (
 	defaultDevSigningKey   = "template-development-signing-key-32bytes!"
-	maxCIMDResponseBytes   = 64 * 1024
 	defaultTokenClockSkew  = 30 * time.Second
 	defaultAuthCodeTTL     = 5 * time.Minute
 	defaultAccessTokenTTL  = 1 * time.Hour
+	maxRegisteredClients   = 4096
+	maxPendingAuthCodes    = 4096
 	protectedResourcePath  = "/.well-known/oauth-protected-resource"
 	authServerMetadataPath = "/.well-known/oauth-authorization-server"
 )
 
 var supportedScopes = []string{"tools:read", "tools:execute", "admin:access"}
+
+// RegisteredClient represents an OAuth 2.1 public client registered via RFC 7591 DCR
+// or resolved via a Client ID Metadata Document (CIMD).
+type RegisteredClient = authutil.ClientMetadata
 
 // AuthServer manages OAuth 2.1 metadata discovery (RFC 9728 / RFC 8414),
 // Dynamic Client Registration (RFC 7591), Client ID Metadata Documents (CIMD),
@@ -43,15 +47,16 @@ var supportedScopes = []string{"tools:read", "tools:execute", "admin:access"}
 // In this template, ephemeral authorization codes and registered clients live in memory.
 // For production multi-instance Cloud Run deployments, swap the stores for Firestore/PostgreSQL/Redis.
 type AuthServer struct {
-	mu            sync.RWMutex
-	signingKey    []byte
-	serverName    string
-	publicBaseURL string
-	logger        *slog.Logger
-	httpClient    *http.Client
-	authCodes     map[string]AuthCode
-	clients       map[string]RegisteredClient
-	allowedUsers  map[string]bool
+	mu               sync.RWMutex
+	signingKey       []byte
+	serverName       string
+	publicBaseURL    string
+	trustedProxyHops int
+	logger           *slog.Logger
+	httpClient       *http.Client
+	authCodes        map[string]AuthCode
+	clients          map[string]RegisteredClient
+	allowedUsers     map[string]bool
 }
 
 // AuthCode stores ephemeral OAuth 2.1 authorization code state for PKCE verification.
@@ -65,15 +70,6 @@ type AuthCode struct {
 	Scope               string
 	UserID              string
 	ExpiresAt           time.Time
-}
-
-// RegisteredClient represents an OAuth 2.1 public client registered via RFC 7591 DCR
-// or resolved via a Client ID Metadata Document (CIMD).
-type RegisteredClient struct {
-	ClientID     string   `json:"client_id"`
-	ClientName   string   `json:"client_name,omitempty"`
-	RedirectURIs []string `json:"redirect_uris"`
-	IssuedAt     int64    `json:"client_id_issued_at,omitempty"`
 }
 
 // AccessTokenClaims defines the JWT v5 claims carried by stateless Bearer tokens.
@@ -103,116 +99,36 @@ func NewAuthServer(serverName string, logger *slog.Logger) *AuthServer {
 		serverName:    serverName,
 		publicBaseURL: publicBaseURL,
 		logger:        logger,
-		httpClient:    SafeHTTPClient(),
+		httpClient:    netsec.SafeHTTPClient(),
 		authCodes:     make(map[string]AuthCode),
 		clients:       make(map[string]RegisteredClient),
 		allowedUsers:  map[string]bool{"developer@example.com": true},
 	}
 }
 
-type contextKey string
-
-const claimsContextKey contextKey = "jwt_claims"
-
-// ContextWithClaims injects parsed JWT claims into a context.
-func ContextWithClaims(ctx context.Context, claims jwt.MapClaims) context.Context {
-	return context.WithValue(ctx, claimsContextKey, claims)
+// SetTrustedProxyHops configures the right-to-left X-Forwarded-For hop count
+// used when enriching OAuth security logs with remoteIP.
+func (a *AuthServer) SetTrustedProxyHops(hops int) {
+	if hops < 0 {
+		hops = 0
+	}
+	a.mu.Lock()
+	a.trustedProxyHops = hops
+	a.mu.Unlock()
 }
 
-// ClaimsFromContext extracts JWT claims from context if present.
-func ClaimsFromContext(ctx context.Context) (jwt.MapClaims, bool) {
-	if ctx == nil {
-		return nil, false
-	}
-	claims, ok := ctx.Value(claimsContextKey).(jwt.MapClaims)
-	return claims, ok
+func (a *AuthServer) reqLogger(r *http.Request) *slog.Logger {
+	a.mu.RLock()
+	hops := a.trustedProxyHops
+	a.mu.RUnlock()
+	return telemetry.RequestLogger(r,
+		telemetry.WithBaseLogger(a.logger),
+		telemetry.WithTrustedProxyHops(hops),
+	)
 }
 
-// HasScope checks whether a claim map contains the required scope.
-// It supports both string arrays (e.g. ["tools:read", "admin:access"]) and
-// space-delimited string claims (e.g. "tools:read admin:access").
-func HasScope(claims jwt.MapClaims, requiredScope string) bool {
-	if claims == nil || requiredScope == "" {
-		return false
-	}
-
-	scopeClaim, exists := claims["scopes"]
-	if !exists {
-		scopeClaim = claims["scope"]
-	}
-	if scopeClaim == nil {
-		return false
-	}
-
-	switch v := scopeClaim.(type) {
-	case []any:
-		for _, item := range v {
-			if s, ok := item.(string); ok && (s == requiredScope || s == "*") {
-				return true
-			}
-		}
-	case []string:
-		for _, s := range v {
-			if s == requiredScope || s == "*" {
-				return true
-			}
-		}
-	case string:
-		for s := range strings.FieldsSeq(v) {
-			if s == requiredScope || s == "*" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func tokenInfoHasScope(info *sdkauth.TokenInfo, requiredScope string) bool {
-	if info == nil || requiredScope == "" {
-		return false
-	}
-	for _, s := range info.Scopes {
-		if s == requiredScope || s == "*" {
-			return true
-		}
-	}
-	return false
-}
-
-// RequireScope is a generic type-safe decorator that gates individual MCP tool handlers
-// behind a specific required OAuth scope (Principle of Least Privilege).
-//
-// It inspects the go-sdk auth.TokenInfo populated by RequireBearerToken first and
-// falls back to custom jwt.MapClaims injected via ContextWithClaims.
-func RequireScope[In, Out any](
-	requiredScope string,
-	handler func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, Out, error),
-) func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, Out, error) {
-	return func(ctx context.Context, req *mcp.CallToolRequest, args In) (*mcp.CallToolResult, Out, error) {
-		authorized := tokenInfoHasScope(sdkauth.TokenInfoFromContext(ctx), requiredScope)
-		if !authorized {
-			if claims, ok := ClaimsFromContext(ctx); ok {
-				authorized = HasScope(claims, requiredScope)
-			}
-		}
-
-		if !authorized {
-			var zeroOut Out
-			return &mcp.CallToolResult{
-				Content: []mcp.Content{
-					&mcp.TextContent{
-						Text: fmt.Sprintf(
-							"Permission Denied: Caller lacks required OAuth scope %q. "+
-								"Upgrade permissions at the authorization portal or request this scope from your administrator.",
-							requiredScope,
-						),
-					},
-				},
-				IsError: true,
-			}, zeroOut, nil
-		}
-		return handler(ctx, req, args)
-	}
+func (a *AuthServer) baseURL(r *http.Request) string {
+	return authutil.RequestBaseURL(r, a.publicBaseURL)
 }
 
 // ── Ingress Middleware: Official go-sdk/auth Stateless JWT Validation ───────
@@ -224,21 +140,21 @@ func (a *AuthServer) VerifyToken(_ context.Context, tokenStr string, req *http.R
 	token, err := jwt.ParseWithClaims(
 		tokenStr,
 		claims,
-		func(t *jwt.Token) (any, error) {
+		func(_ *jwt.Token) (any, error) {
 			return a.signingKey, nil
 		},
 		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
 		jwt.WithLeeway(defaultTokenClockSkew),
 	)
 	if err != nil || !token.Valid {
-		requestLoggerWithBase(a.logger, req).Warn("access token rejected",
+		a.reqLogger(req).Warn("access token rejected",
 			"event", "auth_rejected",
 			"reason", "invalid_or_expired",
 		)
 		return nil, fmt.Errorf("%w: access token is invalid or expired", sdkauth.ErrInvalidToken)
 	}
 	if claims.ExpiresAt == nil {
-		requestLoggerWithBase(a.logger, req).Warn("access token rejected",
+		a.reqLogger(req).Warn("access token rejected",
 			"event", "auth_rejected",
 			"reason", "missing_exp",
 		)
@@ -248,20 +164,8 @@ func (a *AuthServer) VerifyToken(_ context.Context, tokenStr string, req *http.R
 	// Enforce RFC 8707 Resource Indicators when an audience claim is present on the token.
 	if len(claims.Audience) > 0 && req != nil {
 		baseURL := a.baseURL(req)
-		allowedResources := []string{
-			baseURL + "/mcp",
-			baseURL + "/sse",
-			baseURL,
-		}
-		matched := false
-		for _, res := range allowedResources {
-			if oauthex.MatchesResource(claims.Audience, res) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			requestLoggerWithBase(a.logger, req).Warn("access token audience mismatch",
+		if !authutil.MatchesAnyResource(claims.Audience, baseURL+"/mcp", baseURL+"/sse", baseURL) {
+			a.reqLogger(req).Warn("access token audience mismatch",
 				"event", "auth_rejected",
 				"reason", "audience_mismatch",
 			)
@@ -380,14 +284,14 @@ func (a *AuthServer) HandleClientRegistration(w http.ResponseWriter, r *http.Req
 		RedirectURIs []string `json:"redirect_uris"`
 		ClientName   string   `json:"client_name"`
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxCIMDResponseBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, authutil.MaxCIMDResponseBytes)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.RedirectURIs) == 0 {
 		http.Error(w, "Invalid client registration payload", http.StatusBadRequest)
 		return
 	}
 
 	for _, rawURI := range req.RedirectURIs {
-		if !isValidRedirectURIFormat(rawURI) {
+		if !authutil.IsValidRedirectURIFormat(rawURI) {
 			http.Error(w, "Invalid redirect_uri in client registration", http.StatusBadRequest)
 			return
 		}
@@ -406,7 +310,7 @@ func (a *AuthServer) HandleClientRegistration(w http.ResponseWriter, r *http.Req
 	a.clients[clientID] = client
 	a.mu.Unlock()
 
-	requestLoggerWithBase(a.logger, r).Info("registered public OAuth client",
+	a.reqLogger(r).Info("registered public OAuth client",
 		"event", "dcr_registered",
 		"client_id", clientID,
 		"redirect_uri_count", len(client.RedirectURIs),
@@ -484,11 +388,11 @@ func (a *AuthServer) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 
 	client, err := a.resolveClient(r.Context(), clientID)
 	if err != nil {
-		a.logger.Warn("rejected OAuth client", "client_id", clientID, "error", err)
+		a.reqLogger(r).Warn("rejected OAuth client", "client_id", clientID, "error", err)
 		http.Error(w, "Unknown or invalid OAuth client", http.StatusBadRequest)
 		return
 	}
-	if !clientAllowsRedirectURI(client, redirectURI) {
+	if !authutil.ClientAllowsRedirectURI(client.RedirectURIs, redirectURI) {
 		http.Error(w, "redirect_uri is not registered for this client", http.StatusBadRequest)
 		return
 	}
@@ -535,47 +439,11 @@ func (a *AuthServer) resolveClient(ctx context.Context, clientID string) (Regist
 		return client, nil
 	}
 
-	// Client ID Metadata Document (CIMD): HTTPS URL identifying the client metadata JSON.
 	if strings.HasPrefix(clientID, "https://") {
-		return a.fetchClientIDMetadataDocument(ctx, clientID)
+		return authutil.FetchCIMD(ctx, a.httpClient, clientID)
 	}
 
 	return RegisteredClient{}, fmt.Errorf("client %q is not registered", clientID)
-}
-
-func (a *AuthServer) fetchClientIDMetadataDocument(ctx context.Context, metadataURL string) (RegisteredClient, error) {
-	parsed, err := url.Parse(metadataURL)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.Path == "" || parsed.Path == "/" {
-		return RegisteredClient{}, fmt.Errorf("invalid CIMD client_id URL %q", metadataURL)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metadataURL, nil)
-	if err != nil {
-		return RegisteredClient{}, fmt.Errorf("creating CIMD request: %w", err)
-	}
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := a.httpClient.Do(req)
-	if err != nil {
-		return RegisteredClient{}, fmt.Errorf("fetching CIMD metadata: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return RegisteredClient{}, fmt.Errorf("CIMD endpoint returned status %d", resp.StatusCode)
-	}
-
-	var doc RegisteredClient
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxCIMDResponseBytes)).Decode(&doc); err != nil {
-		return RegisteredClient{}, fmt.Errorf("decoding CIMD metadata: %w", err)
-	}
-	if doc.ClientID != metadataURL {
-		return RegisteredClient{}, fmt.Errorf("CIMD client_id %q does not match URL %q", doc.ClientID, metadataURL)
-	}
-	if len(doc.RedirectURIs) == 0 {
-		return RegisteredClient{}, errors.New("CIMD metadata declares no redirect_uris")
-	}
-	return doc, nil
 }
 
 // HandleTokenExchange exchanges authorization code + PKCE verifier for a signed stateless JWT.
@@ -585,7 +453,7 @@ func (a *AuthServer) HandleTokenExchange(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, maxCIMDResponseBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, authutil.MaxCIMDResponseBytes)
 	if err := r.ParseForm(); err != nil {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "Malformed token request body")
 		return
@@ -612,7 +480,7 @@ func (a *AuthServer) HandleTokenExchange(w http.ResponseWriter, r *http.Request)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "client_id mismatch")
 		return
 	}
-	if redirectURI != "" && !validateRedirectURI(authCode.RedirectURI, redirectURI) {
+	if redirectURI != "" && !authutil.ValidateRedirectURI(authCode.RedirectURI, redirectURI) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "Redirect URI mismatch")
 		return
 	}
@@ -645,7 +513,7 @@ func (a *AuthServer) HandleTokenExchange(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	requestLoggerWithBase(a.logger, r).Info("issued access token",
+	a.reqLogger(r).Info("issued access token",
 		"event", "token_issued",
 		"sub", authCode.UserID,
 		"client_id", authCode.ClientID,
@@ -698,118 +566,4 @@ func (a *AuthServer) GenerateAccessTokenForResource(userID string, scopes []stri
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	return token.SignedString(a.signingKey)
-}
-
-// ── SSRF-Safe Dynamic Client Validation Dialer ──────────────────────────────
-
-// SafeHTTPClient returns an HTTP client configured with dialer checks that block
-// private, loopback, link-local, multicast, and unspecified IP addresses when
-// resolving remote metadata documents (CIMD).
-func SafeHTTPClient() *http.Client {
-	return &http.Client{
-		Timeout: 5 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 {
-				return errors.New("stopped after 3 redirects")
-			}
-			if req.URL.Scheme != "https" {
-				return fmt.Errorf("redirect to non-HTTPS scheme %q blocked", req.URL.Scheme)
-			}
-			return nil
-		},
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				host, port, err := net.SplitHostPort(addr)
-				if err != nil {
-					return nil, err
-				}
-
-				ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
-				if err != nil {
-					return nil, err
-				}
-				if len(ips) == 0 {
-					return nil, fmt.Errorf("no IP addresses resolved for %q", host)
-				}
-
-				for _, ip := range ips {
-					if isBlockedIP(ip) {
-						return nil, fmt.Errorf("connection to private/loopback IP blocked by SSRF defense: %s", ip)
-					}
-				}
-
-				dialer := net.Dialer{Timeout: 3 * time.Second}
-				return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
-			},
-		},
-	}
-}
-
-func isBlockedIP(ip net.IP) bool {
-	return ip.IsLoopback() ||
-		ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() ||
-		ip.IsUnspecified()
-}
-
-func (a *AuthServer) baseURL(r *http.Request) string {
-	if a.publicBaseURL != "" {
-		return a.publicBaseURL
-	}
-	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-		scheme = "https"
-	}
-	return scheme + "://" + r.Host
-}
-
-func clientAllowsRedirectURI(client RegisteredClient, redirectURI string) bool {
-	for _, registered := range client.RedirectURIs {
-		if validateRedirectURI(registered, redirectURI) {
-			return true
-		}
-	}
-	return false
-}
-
-func isValidRedirectURIFormat(rawURI string) bool {
-	u, err := url.Parse(rawURI)
-	if err != nil || u.Scheme == "" {
-		return false
-	}
-	if u.Scheme == "https" {
-		return u.Host != ""
-	}
-	if u.Scheme == "http" {
-		host := u.Hostname()
-		return host == "localhost" || host == "127.0.0.1" || host == "::1"
-	}
-	// Custom native-app URI schemes (RFC 8252) are permitted if non-empty.
-	return u.Scheme != "javascript" && u.Scheme != "data"
-}
-
-// validateRedirectURI verifies redirect URIs with loopback port agnosticism (RFC 8252).
-func validateRedirectURI(expected, actual string) bool {
-	if expected == actual {
-		return true
-	}
-	expURL, err1 := url.Parse(expected)
-	actURL, err2 := url.Parse(actual)
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	if expURL.Scheme != actURL.Scheme {
-		return false
-	}
-
-	isLoopback := func(host string) bool {
-		return host == "localhost" || host == "127.0.0.1" || host == "::1"
-	}
-
-	if isLoopback(expURL.Hostname()) && isLoopback(actURL.Hostname()) {
-		return expURL.Path == actURL.Path
-	}
-	return false
 }

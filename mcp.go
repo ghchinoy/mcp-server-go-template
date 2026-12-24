@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ghchinoy/mcpkit/authutil"
+	"github.com/ghchinoy/mcpkit/telemetry"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -40,7 +42,7 @@ func NewMCPServer(logger *slog.Logger) *mcp.Server {
 
 // NewMCPServerWithHooks instantiates an MCP server and optionally registers an
 // external MCP receiving middleware (such as OpenTelemetry tracing/metrics) via hooks.
-func NewMCPServerWithHooks(logger *slog.Logger, hooks *ServerHooks) *mcp.Server {
+func NewMCPServerWithHooks(logger *slog.Logger, hooks *telemetry.ServerHooks) *mcp.Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -80,7 +82,7 @@ func NewMCPServerWithHooks(logger *slog.Logger, hooks *ServerHooks) *mcp.Server 
 		SetCacheable:      setCacheablePolicy,
 	})
 
-	server.AddReceivingMiddleware(MCPTelemetryMiddleware(logger))
+	server.AddReceivingMiddleware(telemetry.MCPTelemetryMiddleware(logger))
 	if hooks != nil && hooks.MCPMiddleware != nil {
 		server.AddReceivingMiddleware(hooks.MCPMiddleware)
 	}
@@ -145,7 +147,7 @@ func NewMCPServerWithHooks(logger *slog.Logger, hooks *ServerHooks) *mcp.Server 
 			IdempotentHint:  true,
 			OpenWorldHint:   boolPtr(false),
 		},
-	}, RequireScope("admin:access", adminPurgeCacheHandler))
+	}, authutil.RequireScope("admin:access", adminPurgeCacheHandler))
 
 	// ── 2. Register Prompts ─────────────────────────────────────────────────
 
