@@ -34,7 +34,7 @@ Identify:
 - **Explicit Risk Boundaries (`ToolAnnotations`):** Set `ReadOnlyHint`, `DestructiveHint`, `IdempotentHint`, and `OpenWorldHint` explicitly on every tool. Omitted `DestructiveHint` and `OpenWorldHint` fields default to `true` under the MCP specification.
 - **Resources & Completions:** Dynamic RFC 6570 URI templates (`AddResourceTemplate`) and prefix autocompletion targets (`CompletionHandler`).
 - **Authentication Strategy:** Local bypass (`DISABLE_AUTH=true`), Bearer JWT, or full OAuth 2.1 with `PUBLIC_BASE_URL`.
-- **Streaming Timeout Budget:** For pure stateless POST servers, `http.Server.WriteTimeout: 60s` bounds request duration. If the server holds long-lived legacy SSE streams, `subscriptions/listen` streams, or streaming A2A tasks open past 60 seconds, keep `WriteTimeout: 0` and rely on `ReadHeaderTimeout`, `IdleTimeout`, `PropagateRequestCancellation`, and `StreamKeepAlive`.
+- **Streaming Timeout & Heartbeat Rules:** Keep `http.Server.WriteTimeout: 0` on dual-transport MCP servers so long-lived `subscriptions/listen` and legacy `GET /sse` streams are not severed at 60 seconds, and omit `ServerOptions.KeepAlive` when `StreamableHTTPOptions.Stateless` is `true` (stateless transports reject server-to-client `ping` RPCs; rely on `StreamableHTTPOptions.StreamKeepAlive` and `PropagateRequestCancellation` instead).
 
 ### 2. Define Typed Structs with `jsonschema` Tags
 Define argument structs using standard Go types and `jsonschema` struct tags. The SDK infers JSON Schema 2020-12 definitions from these tags and caches them via `ServerOptions.SchemaCache`:

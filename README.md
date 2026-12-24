@@ -13,7 +13,7 @@ The official `modelcontextprotocol/go-sdk` supplies the wire protocol, transport
 * **Runnable OAuth 2.1 Public Authorization Server + SSRF-Safe CIMD (`auth.go`):** Pairs `go-sdk/auth` and `go-sdk/oauthex` resource-server validation with a complete authorization server (`/api/oauth/register` RFC 7591 DCR, `/authorize` with PKCE S256, RFC 8252 loopback matching, RFC 9207 `iss`, live SSRF-safe CIMD resolution via `SafeHTTPClient()`, `/api/oauth/token` with RFC 8707 audience binding, and a local `token` CLI subcommand).
 * **Per-Tool Least-Privilege Access Control (`RequireScope`):** `go-sdk/auth.RequireBearerToken` gates at the HTTP route level. Generic `RequireScope[In, Out any]` decorators read `auth.TokenInfoFromContext` to enforce distinct scopes per tool over a single multiplexed endpoint.
 * **Production Dual-Transport Ingress (`multiplexer.go`):** Exposes `/mcp` as the canonical Streamable HTTP endpoint alongside `/sse` and `/` aliases, routing SEP-2243 `MCP-Protocol-Version` headers to stateless Streamable HTTP while restricting `X-Mcp-Force-Sse` to `GET` requests so edge proxies like Google Front End (GFE) never break Streamable-HTTP POST handshakes.
-* **Hardened Cloud Runtime & CI:** Includes a multi-stage non-root `Dockerfile`, `http.NewCrossOriginProtection()`, `log/slog`, redacted `OnRequestSummary` telemetry, graceful `SIGTERM` shutdown, and GitHub Actions running `go vet`, `-race`, `govulncheck`, and `npm audit`.
+* **Hardened Cloud Runtime, Rate Limiting & Observability:** Includes a multi-stage non-root `Dockerfile`, `http.NewCrossOriginProtection()`, zero-dependency bounded per-IP rate limiting with `TRUSTED_PROXY_HOPS`, Cloud Logging JSON `slog` + `X-Cloud-Trace-Context` correlation, `server.AddReceivingMiddleware` telemetry (with an optional OpenTelemetry hook seam), graceful `SIGTERM` shutdown, a starter [`scripts/observability.sh`](scripts/observability.sh) dashboard script ([docs/observability.md](docs/observability.md)), and CI running `go vet`, `-race`, `govulncheck`, and `npm audit`.
 * **Agent Plugin & Scaffolder Skill:** Packages `plugin.json`, `mcp.json`, and `skills/mcp-go-scaffolder/SKILL.md` so AI coding assistants can add typed tools, resource templates, completions, and tests autonomously.
 
 ---
@@ -150,7 +150,7 @@ export GCP_PROJECT="your-gcp-project-id"
 make deploy-cloudrun
 ```
 
-Set `JWT_SIGNING_KEY` (32+ random bytes) and `PUBLIC_BASE_URL` (your canonical Cloud Run HTTPS origin) in your Cloud Run service environment variables. The multi-stage [Dockerfile](Dockerfile) compiles with `golang:1.27-alpine` and executes as a non-root user on `alpine:3.21`.
+Set `JWT_SIGNING_KEY` (32+ random bytes), `PUBLIC_BASE_URL` (your canonical Cloud Run HTTPS origin), and `TRUSTED_PROXY_HOPS=1` (behind Google Front End) in your Cloud Run service environment variables. The multi-stage [Dockerfile](Dockerfile) compiles with `golang:1.27-alpine` and executes as a non-root user on `alpine:3.21`. To provision Cloud Logging metrics and a Cloud Monitoring dashboard, run `./scripts/observability.sh --project "$GCP_PROJECT" --service mcp-server` (see [docs/observability.md](docs/observability.md)).
 
 ---
 

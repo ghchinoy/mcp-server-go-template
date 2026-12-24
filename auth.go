@@ -231,9 +231,17 @@ func (a *AuthServer) VerifyToken(_ context.Context, tokenStr string, req *http.R
 		jwt.WithLeeway(defaultTokenClockSkew),
 	)
 	if err != nil || !token.Valid {
+		requestLoggerWithBase(a.logger, req).Warn("access token rejected",
+			"event", "auth_rejected",
+			"reason", "invalid_or_expired",
+		)
 		return nil, fmt.Errorf("%w: access token is invalid or expired", sdkauth.ErrInvalidToken)
 	}
 	if claims.ExpiresAt == nil {
+		requestLoggerWithBase(a.logger, req).Warn("access token rejected",
+			"event", "auth_rejected",
+			"reason", "missing_exp",
+		)
 		return nil, fmt.Errorf("%w: access token is missing exp claim", sdkauth.ErrInvalidToken)
 	}
 
@@ -253,6 +261,10 @@ func (a *AuthServer) VerifyToken(_ context.Context, tokenStr string, req *http.R
 			}
 		}
 		if !matched {
+			requestLoggerWithBase(a.logger, req).Warn("access token audience mismatch",
+				"event", "auth_rejected",
+				"reason", "audience_mismatch",
+			)
 			return nil, fmt.Errorf("%w: token audience does not match this MCP resource", sdkauth.ErrInvalidToken)
 		}
 	}
@@ -390,12 +402,61 @@ func (a *AuthServer) HandleClientRegistration(w http.ResponseWriter, r *http.Req
 	}
 
 	a.mu.Lock()
+	a.evictClientsIfFullLocked()
 	a.clients[clientID] = client
 	a.mu.Unlock()
+
+	requestLoggerWithBase(a.logger, r).Info("registered public OAuth client",
+		"event", "dcr_registered",
+		"client_id", clientID,
+		"redirect_uri_count", len(client.RedirectURIs),
+	)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(client)
+}
+
+func (a *AuthServer) evictClientsIfFullLocked() {
+	if len(a.clients) < maxRegisteredClients {
+		return
+	}
+	var oldestID string
+	var oldestIssued int64
+	for id, c := range a.clients {
+		if oldestID == "" || c.IssuedAt < oldestIssued {
+			oldestID = id
+			oldestIssued = c.IssuedAt
+		}
+	}
+	if oldestID != "" {
+		delete(a.clients, oldestID)
+	}
+}
+
+func (a *AuthServer) evictAuthCodesIfFullLocked(now time.Time) {
+	if len(a.authCodes) < maxPendingAuthCodes {
+		return
+	}
+	for k, c := range a.authCodes {
+		if now.After(c.ExpiresAt) {
+			delete(a.authCodes, k)
+		}
+	}
+	if len(a.authCodes) < maxPendingAuthCodes {
+		return
+	}
+	var oldestCode string
+	var oldestExp time.Time
+	for k, c := range a.authCodes {
+		if oldestCode == "" || c.ExpiresAt.Before(oldestExp) {
+			oldestCode = k
+			oldestExp = c.ExpiresAt
+		}
+	}
+	if oldestCode != "" {
+		delete(a.authCodes, oldestCode)
+	}
 }
 
 // ── Authorization & Consent (RFC 7636 PKCE + CIMD) ──────────────────────────
@@ -446,6 +507,7 @@ func (a *AuthServer) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 
 	a.mu.Lock()
+	a.evictAuthCodesIfFullLocked(time.Now())
 	a.authCodes[code] = authCode
 	a.mu.Unlock()
 
@@ -582,6 +644,12 @@ func (a *AuthServer) HandleTokenExchange(w http.ResponseWriter, r *http.Request)
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "Failed to generate token")
 		return
 	}
+
+	requestLoggerWithBase(a.logger, r).Info("issued access token",
+		"event", "token_issued",
+		"sub", authCode.UserID,
+		"client_id", authCode.ClientID,
+	)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")

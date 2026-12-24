@@ -8,6 +8,7 @@
 .env.*
 bin/
 docs/
+scripts/
 site/
 skills/
 README.md

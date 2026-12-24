@@ -21,6 +21,7 @@ const defaultStreamKeepAlive = 25 * time.Second
 //   - Modern MCP 2026-07-28 and 2025-xx clients (OpenCode, Cursor, Gemini Spark, agy) via Streamable HTTP
 //   - Legacy SSE clients via GET /sse streams and POST ?sessionId=... messages
 type McpMultiplexerHandler struct {
+	logger            *slog.Logger
 	sseHandler        http.Handler
 	streamableHandler http.Handler
 }
@@ -33,14 +34,17 @@ func NewMcpMultiplexerHandler(getServer func(*http.Request) *mcp.Server, logger 
 	}
 
 	return &McpMultiplexerHandler{
+		logger:     logger,
 		sseHandler: mcp.NewSSEHandler(getServer, nil),
 		streamableHandler: mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{
 			Stateless:                    true,
 			Logger:                       logger,
 			PropagateRequestCancellation: true,
 			StreamKeepAlive:              defaultStreamKeepAlive,
-			OnRequestSummary: func(_ context.Context, summary mcp.StreamableHTTPRequestSummary) {
-				logger.Info("mcp request",
+			// Logged at Debug because canonical dispatched telemetry is emitted
+			// once per call by MCPTelemetryMiddleware (AddReceivingMiddleware).
+			OnRequestSummary: func(ctx context.Context, summary mcp.StreamableHTTPRequestSummary) {
+				loggerFromContext(ctx, logger).Debug("mcp streamable pre-dispatch summary",
 					"method", summary.Method,
 					"is_notification", summary.IsNotification,
 					"is_response", summary.IsResponse,
@@ -51,11 +55,16 @@ func NewMcpMultiplexerHandler(getServer func(*http.Request) *mcp.Server, logger 
 }
 
 func (h *McpMultiplexerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ctx := contextWithRequestLogger(r.Context(), requestLoggerWithBase(h.logger, r))
+	if protoVer := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version")); protoVer != "" {
+		ctx = contextWithProtocolVersion(ctx, protoVer)
+	}
+
 	// 1. Allow GET clients to explicitly force legacy SSE mode via request header
 	//    (restricted to GET so Streamable-HTTP clients that attach this header
 	//    unconditionally to POST handshakes do not get misrouted to SSEHandler).
 	if r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("X-Mcp-Force-Sse"), "true") {
-		h.sseHandler.ServeHTTP(w, r)
+		h.sseHandler.ServeHTTP(w, r.WithContext(contextWithTransport(ctx, transportLegacySSE)))
 		return
 	}
 
@@ -77,10 +86,10 @@ func (h *McpMultiplexerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		r.Header.Get("Mcp-Session-Id") != "" ||
 		r.Method == http.MethodDelete ||
 		(r.Method == http.MethodPost && !hasSessionID) {
-		h.streamableHandler.ServeHTTP(w, r)
+		h.streamableHandler.ServeHTTP(w, r.WithContext(contextWithTransport(ctx, transportStreamableHTTP)))
 		return
 	}
 
 	// 4. Default fallback: Legacy Server-Sent Events (GET stream or POST with query sessionId).
-	h.sseHandler.ServeHTTP(w, r)
+	h.sseHandler.ServeHTTP(w, r.WithContext(contextWithTransport(ctx, transportLegacySSE)))
 }

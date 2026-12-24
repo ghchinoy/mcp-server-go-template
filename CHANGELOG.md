@@ -4,6 +4,18 @@ All notable changes to `mcp-server-go-template` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-23
+
+### Fixed
+- Removed `ServerOptions.KeepAlive` and `KeepAliveFailureThreshold` from `NewMCPServer` so stateless `StreamableHTTPHandler` transports do not issue server-to-client `ping` RPCs that kill long-lived `subscriptions/listen` streams; transport-level `StreamKeepAlive` (25s) handles SSE heartbeats instead.
+- Changed `http.Server.WriteTimeout` to `0` so dual-transport MCP servers do not forcibly sever `subscriptions/listen` and legacy `GET /sse` streams after 60 seconds.
+
+### Added
+- Cloud Logging compatible JSON `slog` formatting (`severity` / `message` to stdout when `K_SERVICE` is set or `LOG_FORMAT=json`) and `X-Cloud-Trace-Context` correlation (`logging.googleapis.com/trace`) in `observability.go`.
+- Canonical `MCPTelemetryMiddleware` wired via `server.AddReceivingMiddleware` emitting `event="mcp_request_completed"` across both Streamable HTTP and legacy SSE, plus an optional `ServerHooks` seam for downstream OpenTelemetry instrumentation without adding OTel dependencies to `go.mod`.
+- Zero-dependency `security.go` with `TRUSTED_PROXY_HOPS` right-to-left `X-Forwarded-For` client IP extraction, bounded per-IP token-bucket rate limiters (`maxEntries=4096`) across `/api/oauth/register`, `/authorize`, `/api/oauth/token`, and MCP ingress (burst-safe for parallel agent tool fan-outs), `http.MaxBytesReader` caps, and bounded in-memory `a.clients` / `a.authCodes` maps.
+- Idempotent `scripts/observability.sh` (`--dry-run`, `--project`, `--service`, `--metric-prefix`) and `docs/observability.md` for provisioning low-cardinality Cloud Logging metrics and a 3-row Cloud Monitoring dashboard.
+
 ## [2.0.0] - 2026-12-23
 
 ### Added

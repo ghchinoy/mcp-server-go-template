@@ -21,15 +21,22 @@ var (
 	requireAuth = true
 )
 
-func newLogger() *slog.Logger {
-	opts := &slog.HandlerOptions{Level: slog.LevelInfo}
-	if strings.EqualFold(os.Getenv("LOG_FORMAT"), "json") {
-		return slog.New(slog.NewJSONHandler(os.Stderr, opts))
-	}
-	return slog.New(slog.NewTextHandler(os.Stderr, opts))
+func buildHTTPMux(mcpServer *mcp.Server, authServer *AuthServer, enforceAuth bool, logger *slog.Logger) *http.ServeMux {
+	return buildHTTPMuxWithOptions(mcpServer, authServer, enforceAuth, logger, defaultRateLimiters(), nil)
 }
 
-func buildHTTPMux(mcpServer *mcp.Server, authServer *AuthServer, enforceAuth bool, logger *slog.Logger) *http.ServeMux {
+func buildHTTPMuxWithOptions(
+	mcpServer *mcp.Server,
+	authServer *AuthServer,
+	enforceAuth bool,
+	logger *slog.Logger,
+	limiters *rateLimiters,
+	hooks *ServerHooks,
+) *http.ServeMux {
+	if limiters == nil {
+		limiters = defaultRateLimiters()
+	}
+
 	mcpMultiplexer := NewMcpMultiplexerHandler(func(_ *http.Request) *mcp.Server {
 		return mcpServer
 	}, logger)
@@ -47,22 +54,42 @@ func buildHTTPMux(mcpServer *mcp.Server, authServer *AuthServer, enforceAuth boo
 	mux.HandleFunc(protectedResourcePath+"/mcp", authServer.HandleProtectedResourceMetadata)
 	mux.HandleFunc(protectedResourcePath+"/sse", authServer.HandleProtectedResourceMetadata)
 	mux.HandleFunc(authServerMetadataPath, authServer.HandleAuthServerMetadata)
-	mux.HandleFunc("/api/oauth/register", authServer.HandleClientRegistration)
-	mux.HandleFunc("/authorize", authServer.HandleAuthorize)
-	mux.HandleFunc("/api/oauth/token", authServer.HandleTokenExchange)
+	mux.Handle("/api/oauth/register", limiters.dcr.wrap("dcr", 60, limitRequestBody(maxOAuthRequestBodyBytes, http.HandlerFunc(authServer.HandleClientRegistration))))
+	mux.Handle("/authorize", limiters.oauth.wrap("oauth", 5, http.HandlerFunc(authServer.HandleAuthorize)))
+	mux.Handle("/api/oauth/token", limiters.oauth.wrap("oauth", 5, limitRequestBody(maxOAuthRequestBodyBytes, http.HandlerFunc(authServer.HandleTokenExchange))))
 
 	// MCP Ingress endpoints (/mcp canonical, /sse legacy alias, /{$} exact root probe)
 	var mcpHandler http.Handler = mcpMultiplexer
 	if enforceAuth {
 		mcpHandler = authServer.RequireBearer(mcpHandler)
 	}
+	mcpHandler = limitRequestBody(maxMCPRequestBodyBytes, mcpHandler)
+	mcpHandler = limiters.mcp.wrap("mcp", 5, mcpHandler)
 	mcpHandler = http.NewCrossOriginProtection().Handler(mcpHandler)
+	if hooks != nil && hooks.HTTPMiddleware != nil {
+		mcpHandler = hooks.HTTPMiddleware(mcpHandler)
+	}
 
 	mux.Handle("/mcp", mcpHandler)
 	mux.Handle("/sse", mcpHandler)
 	mux.Handle("/{$}", mcpHandler)
 
 	return mux
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	// WriteTimeout MUST remain 0 on dual-transport MCP servers: long-lived
+	// MCP 2026-07-28 subscriptions/listen streams and legacy GET /sse streams
+	// stay open past 60s. Per-request context cancellation
+	// (PropagateRequestCancellation) and StreamKeepAlive govern stream lifetimes.
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      0,
+		IdleTimeout:       120 * time.Second,
+	}
 }
 
 func main() {
@@ -72,6 +99,14 @@ func main() {
 	}
 
 	logger := newLogger()
+	slog.SetDefault(logger)
+
+	hops, err := parseTrustedProxyHops(os.Getenv("TRUSTED_PROXY_HOPS"))
+	if err != nil {
+		logger.Error("invalid configuration", "error", err)
+		os.Exit(1)
+	}
+	setTrustedProxyHops(hops)
 
 	if envPort := os.Getenv("PORT"); envPort != "" {
 		port = envPort
@@ -84,15 +119,7 @@ func main() {
 	mcpServer := NewMCPServer(logger)
 	authServer := NewAuthServer(serverName, logger)
 	mux := buildHTTPMux(mcpServer, authServer, requireAuth, logger)
-
-	server := &http.Server{
-		Addr:              ":" + port,
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
+	server := newHTTPServer(":"+port, mux)
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
@@ -101,6 +128,7 @@ func main() {
 		logger.Info("server listening",
 			"name", serverName,
 			"version", serverVersion,
+			"trusted_proxy_hops", hops,
 			"url", "http://localhost:"+port,
 			"mcp_endpoint", "http://localhost:"+port+"/mcp",
 			"sse_endpoint", "http://localhost:"+port+"/sse",

@@ -14,15 +14,13 @@ import (
 )
 
 const (
-	serverVersion          = "2.0.0"
+	serverVersion          = "2.1.0"
 	serverWebsiteURL       = "https://github.com/ghchinoy/mcp-server-go-template"
 	lexiconResourcePrefix  = "lexicon://word/"
 	lexiconURITemplate     = "lexicon://word/{word}"
 	statsResourceURI       = "template://stats"
 	listCacheTTLMs         = 60_000
 	lexiconEntryCacheTTLMs = 300_000
-	keepAliveInterval      = 30 * time.Second
-	keepAliveFailureLimit  = 3
 	serverIconDataURI      = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMDBBREQ4IiBzdHJva2Utd2lkdGg9IjIiPjxjaXJjbGUgY3g9IjEyIiBjeT0iMTIiIHI9IjkiLz48cGF0aCBkPSJNOCAxMmg4TTEyIDh2OCIvPjwvc3ZnPg=="
 )
 
@@ -34,9 +32,15 @@ var (
 func boolPtr(v bool) *bool { return &v }
 
 // NewMCPServer instantiates and configures a modern MCP 2026-07-28 compliant server
-// instance with dual-emit tools, resource templates, completions, icons, and
-// SEP-2549 client-side cache hints.
+// instance with dual-emit tools, resource templates, completions, icons, canonical
+// receiving telemetry middleware, and SEP-2549 client-side cache hints.
 func NewMCPServer(logger *slog.Logger) *mcp.Server {
+	return NewMCPServerWithHooks(logger, nil)
+}
+
+// NewMCPServerWithHooks instantiates an MCP server and optionally registers an
+// external MCP receiving middleware (such as OpenTelemetry tracing/metrics) via hooks.
+func NewMCPServerWithHooks(logger *slog.Logger, hooks *ServerHooks) *mcp.Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -60,16 +64,26 @@ func NewMCPServer(logger *slog.Logger) *mcp.Server {
 		Instructions: "You are connected to a production-grade Go MCP Server supporting MCP 2026-07-28. " +
 			"Use the provided tools to search dictionary definitions, query system diagnostics, or echo payloads, " +
 			"and read lexicon://word/{word} resources for direct vocabulary lookups.",
-		Logger:                    logger,
-		KeepAlive:                 keepAliveInterval,
-		KeepAliveFailureThreshold: keepAliveFailureLimit,
-		SchemaCache:               sharedSchemas,
+		Logger:      logger,
+		SchemaCache: sharedSchemas,
+		// KeepAlive and KeepAliveFailureThreshold are intentionally omitted:
+		// ServerOptions.KeepAlive issues server->client JSON-RPC "ping" RPCs,
+		// which stateless Streamable HTTP transports reject ("stateless servers
+		// cannot make requests"), killing long-lived subscriptions/listen streams.
+		// Transport-level StreamableHTTPOptions.StreamKeepAlive handles SSE
+		// heartbeats without server-initiated requests.
+		//
 		// Explicitly omit the deprecated MCP logging capability (SEP-2577);
 		// tools, prompts, resources, and completions are inferred from registrations.
 		Capabilities:      &mcp.ServerCapabilities{},
 		CompletionHandler: completionHandler,
 		SetCacheable:      setCacheablePolicy,
 	})
+
+	server.AddReceivingMiddleware(MCPTelemetryMiddleware(logger))
+	if hooks != nil && hooks.MCPMiddleware != nil {
+		server.AddReceivingMiddleware(hooks.MCPMiddleware)
+	}
 
 	// ── 1. Register Tools ───────────────────────────────────────────────────
 
