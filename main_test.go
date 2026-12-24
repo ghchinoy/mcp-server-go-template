@@ -661,6 +661,9 @@ func TestMCPServer_SEP2640SkillsExtension(t *testing.T) {
 	}
 
 	listed := callRPC(2, "skills/list", map[string]any{})
+	if listed["ttlMs"] != float64(lexiconEntryCacheTTLMs) {
+		t.Errorf("skills/list ttlMs = %v, want %d (SetCacheable must preserve skills.Options.CacheTTLMs)", listed["ttlMs"], lexiconEntryCacheTTLMs)
+	}
 	skillList := listed["skills"].([]any)
 	if len(skillList) != 1 {
 		t.Fatalf("skills/list len = %d, want 1", len(skillList))

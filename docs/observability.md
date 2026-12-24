@@ -20,7 +20,7 @@
 * `path`: HTTP request path (`/mcp`, `/sse`, `/api/oauth/token`, `/api/oauth/register`).
 * `logging.googleapis.com/trace`: Validated 32-hex lowercase Cloud Trace ID parsed from `X-Cloud-Trace-Context` when `CLOUD_TRACE_PROJECT` or `GOOGLE_CLOUD_PROJECT` is set.
 
-`server.AddReceivingMiddleware(MCPTelemetryMiddleware(logger))` emits one canonical `mcp_request_completed` event across both Streamable HTTP and legacy SSE containing `method`, `tool` / `prompt` / `resource`, `sub`, `transport`, `protocol_version`, `duration_ms`, `is_error`, and `ok`.
+`server.AddReceivingMiddleware(telemetry.MCPTelemetryMiddleware(logger))` emits one canonical `mcp_request_completed` event across both Streamable HTTP and legacy SSE containing `method`, `tool` / `prompt` / `resource`, `sub`, `client_name`, `client_version`, `transport`, `protocol_version`, `duration_ms`, `duration_us`, `is_error`, and `ok`. Passing `telemetry.StatelessServerLogger(logger)` to `mcp.ServerOptions.Logger` (and automatically inside `transport.NewMultiplexer`) suppresses ephemeral stateless `server session connected/disconnected` INFO chatter while keeping `mcp_request_completed` at `INFO`.
 
 ### Optional OpenTelemetry Seam
 

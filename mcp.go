@@ -81,7 +81,7 @@ func NewMCPServerWithHooks(logger *slog.Logger, hooks *telemetry.ServerHooks) *m
 		Instructions: "You are connected to a production-grade Go MCP Server supporting MCP 2026-07-28. " +
 			"Use the provided tools to search dictionary definitions, query system diagnostics, or echo payloads, " +
 			"read lexicon://word/{word} resources for direct vocabulary lookups, and discover workflow skills via skills/list.",
-		Logger:      logger,
+		Logger:      telemetry.StatelessServerLogger(logger),
 		SchemaCache: sharedSchemas,
 		// KeepAlive and KeepAliveFailureThreshold are intentionally omitted:
 		// ServerOptions.KeepAlive issues server->client JSON-RPC "ping" RPCs,
@@ -272,6 +272,10 @@ func setCacheablePolicy(_ context.Context, req mcp.Request, cacheable *mcp.Cache
 			return
 		}
 	default:
+		// Preserve explicit TTLs already set by extension handlers (e.g. mcpkit/skills).
+		if cacheable.TTLMs > 0 {
+			return
+		}
 		// server/discover, tools/list, prompts/list, resources/list, resources/templates/list
 		cacheable.TTLMs = listCacheTTLMs
 		cacheable.CacheScope = "public"

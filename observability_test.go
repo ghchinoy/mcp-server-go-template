@@ -96,6 +96,9 @@ func TestMCPTelemetryMiddleware_EmitsCanonicalEvent(t *testing.T) {
 			if rec["sub"] != "alice@example.com" {
 				t.Errorf("mcp_request_completed sub = %v, want %q", rec["sub"], "alice@example.com")
 			}
+			if rec["client_name"] != "telemetry-test" || rec["client_version"] != "1.0.0" {
+				t.Errorf("mcp_request_completed client = (%v, %v), want (telemetry-test, 1.0.0)", rec["client_name"], rec["client_version"])
+			}
 			if rec["transport"] != telemetry.TransportStreamableHTTP {
 				t.Errorf("mcp_request_completed transport = %v, want %q", rec["transport"], telemetry.TransportStreamableHTTP)
 			}
@@ -105,6 +108,12 @@ func TestMCPTelemetryMiddleware_EmitsCanonicalEvent(t *testing.T) {
 			if _, ok := rec["duration_ms"]; !ok {
 				t.Errorf("mcp_request_completed missing duration_ms field: %v", rec)
 			}
+			if _, ok := rec["duration_us"]; !ok {
+				t.Errorf("mcp_request_completed missing duration_us field: %v", rec)
+			}
+		}
+		if msg, _ := rec["message"].(string); strings.Contains(msg, "server session") {
+			t.Errorf("StatelessServerLogger emitted noisy session lifecycle log: %v", rec)
 		}
 	}
 	if !foundCallEvent {

@@ -1,6 +1,6 @@
 github.com/cpuguy83/go-md2man/v2 v2.0.6/go.mod h1:oOW0eioCTA6cOiMLiUPZOpcVxMig6NIQQ7OS05n1F4g=
-github.com/ghchinoy/mcpkit v0.2.0 h1:ZI7qJRiVXj32yVVKF2MahNiFHXVgZefb81BsdlroHAI=
-github.com/ghchinoy/mcpkit v0.2.0/go.mod h1:V+YI+lcJwasfmN0PC4i1B+q7fcIdau3eRhuPK6Yk3Rc=
+github.com/ghchinoy/mcpkit v0.2.1 h1:Zq+qHLOkKrdXvyRKfb2ur1W2E8bdO0AchTvGU+jVElk=
+github.com/ghchinoy/mcpkit v0.2.1/go.mod h1:V+YI+lcJwasfmN0PC4i1B+q7fcIdau3eRhuPK6Yk3Rc=
 github.com/golang-jwt/jwt/v5 v5.4.0 h1:jJN4zDEjOuLrf58D7fEGYMrWDiGczMt+IavHmCc8lvM=
 github.com/golang-jwt/jwt/v5 v5.4.0/go.mod h1:fxCRLWMO43lRc8nhHWY6LGqRcf+1gQWArsqaEUEa5bE=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
