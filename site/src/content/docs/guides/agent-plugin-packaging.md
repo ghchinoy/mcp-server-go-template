@@ -58,7 +58,7 @@ Declare your remote Streamable HTTP or local stdio endpoints in `mcp.json`:
   "mcpServers": {
     "remote-service": {
       "type": "streamable-http",
-      "url": "https://your-server.run.app/sse"
+      "url": "https://your-server.run.app/mcp"
     }
   }
 }

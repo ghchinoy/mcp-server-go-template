@@ -51,8 +51,10 @@ func NewMcpMultiplexerHandler(getServer func(*http.Request) *mcp.Server, logger 
 }
 
 func (h *McpMultiplexerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// 1. Allow clients to explicitly force legacy SSE mode via request header.
-	if strings.EqualFold(r.Header.Get("X-Mcp-Force-Sse"), "true") {
+	// 1. Allow GET clients to explicitly force legacy SSE mode via request header
+	//    (restricted to GET so Streamable-HTTP clients that attach this header
+	//    unconditionally to POST handshakes do not get misrouted to SSEHandler).
+	if r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("X-Mcp-Force-Sse"), "true") {
 		h.sseHandler.ServeHTTP(w, r)
 		return
 	}

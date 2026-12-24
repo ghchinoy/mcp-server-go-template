@@ -1,6 +1,6 @@
 # Architecture Deep Dive: mcp-server-go-template
 
-This document outlines the technical design of `mcp-server-go-template`, covering the dual-transport multiplexer, stateless request handling, zero-trust authentication pipeline, and granular per-tool scope gating.
+This document outlines the technical architecture of `mcp-server-go-template` on Go 1.27.5, `github.com/modelcontextprotocol/go-sdk` v1.9.1, and the MCP `2026-07-28` specification.
 
 ---
 
@@ -9,34 +9,40 @@ This document outlines the technical design of `mcp-server-go-template`, coverin
 ![Go MCP Server Ingress Architecture](images/architecture.webp)
 
 ```text
-Incoming Client Request (Cursor / OpenCode / Claude / Spark)
+Incoming Client Request (Cursor / OpenCode / Claude / Spark / agy)
                           │
                           ▼
-             ┌─────────────────────────┐
-             │   McpMultiplexerHandler │
-             └────────────┬────────────┘
-                          │
-        ┌─────────────────┴─────────────────┐
-        ▼                                   ▼
-┌──────────────────────┐          ┌──────────────────────┐
-│ Streamable HTTP POST │          │  Legacy SSE Stream   │
-│  (Stateless Transport)│          │   (GET /sse stream)  │
-└──────────┬───────────┘          └──────────┬───────────┘
-           │                                 │
-           └────────────────┬────────────────┘
-                            ▼
              ┌─────────────────────────────┐
-             │    RequireBearer Middleware │
-             │  (HMAC-SHA256 JWT Validate) │
-             │   (ContextWithClaims Stash) │
+             │ http.NewCrossOriginProtection│
              └──────────────┬──────────────┘
                             ▼
              ┌─────────────────────────────┐
+             │  sdkauth.RequireBearerToken │
+             │ (HS256 JWT v5 + RFC 8707 aud)│
+             │   (auth.TokenInfo in ctx)   │
+             └──────────────┬──────────────┘
+                            ▼
+             ┌─────────────────────────────┐
+             │    McpMultiplexerHandler    │
+             └──────────────┬──────────────┘
+                            │
+        ┌───────────────────┴───────────────────┐
+        ▼                                       ▼
+┌──────────────────────┐              ┌──────────────────────┐
+│ Streamable HTTP (/mcp)│             │  Legacy SSE (/sse)   │
+│ Stateless + 2026-07-28│             │  (GET /sse stream)   │
+│ OnRequestSummary     │              │                      │
+└──────────┬───────────┘              └──────────┬───────────┘
+           │                                     │
+           └──────────────────┬──────────────────┘
+                              ▼
+             ┌─────────────────────────────┐
              │      MCP Server Router      │
+             │  (SetCacheable + Complete)  │
              │                             │
              │  ┌───────────────────────┐  │
              │  │   Baseline Tools      │  │
-             │  │   (echo, dict_lookup) │  │
+             │  │ (echo, dict_lookup)   │  │
              │  └───────────────────────┘  │
              │  ┌───────────────────────┐  │
              │  │ RequireScope Decorator│  │
@@ -49,37 +55,36 @@ Incoming Client Request (Cursor / OpenCode / Claude / Spark)
 
 ## 2. Dual-Transport Multiplexing
 
-The Go SDK (`github.com/modelcontextprotocol/go-sdk`) provides distinct handlers for SSE and Streamable HTTP:
-- `mcp.NewSSEHandler`
-- `mcp.NewStreamableHTTPHandler`
+`McpMultiplexerHandler` combines `mcp.NewStreamableHTTPHandler` and `mcp.NewSSEHandler` across `/mcp`, `/sse`, and `/{$}`:
 
-Because clients vary in their supported transport implementations, `McpMultiplexerHandler` inspects request characteristics:
-1. `X-Mcp-Force-Sse: true` &rarr; Routes to `SSEHandler`.
-2. `Mcp-Session-Id` header present or `DELETE` method &rarr; Routes to `StreamableHTTPHandler`.
-3. `POST` request without `sessionId` in query params &rarr; Routes to `StreamableHTTPHandler`.
-4. `GET` or `POST` with `?sessionId=XYZ` &rarr; Routes to `SSEHandler`.
+1. `GET` with `X-Mcp-Force-Sse: true` &rarr; Routes to `SSEHandler` (restricted to `GET` so Streamable-HTTP clients sending the header on bare `POST` handshakes are never misrouted).
+2. `MCP-Protocol-Version` header (SEP-2243), `Mcp-Session-Id` header, or `DELETE` method &rarr; Routes to `StreamableHTTPHandler`.
+3. `POST` request without a `?sessionId=` query parameter &rarr; Routes to `StreamableHTTPHandler`.
+4. `GET` or `POST` with `?sessionId=` &rarr; Routes to `SSEHandler`.
 
 ---
 
-## 3. Stateless Serverless Execution
+## 3. Stateless Serverless Execution & Caching
 
-In standard stateful Streamable HTTP, the server keeps in-memory state mapping session IDs to connections. When deployed to serverless environments (Cloud Run, AWS ECS, Fly.io), cold starts and instance replacement destroy in-memory session maps, returning `404 session not found`.
+Configuring `StreamableHTTPOptions` in `multiplexer.go` eliminates session fragility on Cloud Run, AWS ECS, and Fly.io:
 
-Setting `Stateless: true` in `StreamableHTTPOptions` treats every request as an independent, atomic execution unit. This ensures:
-- Zero dependency on persistent container affinity for tool calls.
-- Scale-from-zero compatibility.
-- Minimal RAM overhead (~40MB).
+- `Stateless: true`: Treats every POST request as an independent, atomic execution unit with zero in-memory session state.
+- `PropagateRequestCancellation: true`: Cancels in-flight Go tool contexts when a client disconnects under MCP `2026-07-28`.
+- `StreamKeepAlive: 25 * time.Second`: Writes SSE comment keep-alives on long-lived POST streams to prevent reverse-proxy idle timeouts.
+- `OnRequestSummary`: Emits redacted JSON-RPC method telemetry to `log/slog` after `MaxRequestBodyBytes` enforcement.
+- `SetCacheable` & `SchemaCache`: Advertises SEP-2549 `ttlMs` and `cacheScope` freshness hints on `server/discover`, list responses, and `resources/read`, while caching JSON Schema 2020-12 reflection.
 
 ---
 
-## 4. Zero-Trust OAuth 2.1 & Dynamic Client Registration
+## 4. Zero-Trust OAuth 2.1 & SSRF Defense
 
-The server acts as both an **OAuth 2.1 Resource Server** and an **Authorization Server**:
-- **RFC 9728:** `/.well-known/oauth-protected-resource` advertises resource endpoints and auth servers.
-- **RFC 8414:** `/.well-known/oauth-authorization-server` advertises token and registration endpoints.
-- **RFC 7591:** `POST /api/oauth/register` enables public dynamic client registration for clients like Gemini Spark.
-- **RFC 7636:** PKCE S256 code verifier verification on `/api/oauth/token`.
-- **SSRF Defense:** `SafeHTTPClient()` ensures outbound requests when resolving client metadata URLs never connect to internal or private IP subnets.
+The server acts as both an **OAuth 2.1 Resource Server** (using `go-sdk/auth` and `go-sdk/oauthex`) and an **Authorization Server**:
+
+- **RFC 9728:** `sdkauth.ProtectedResourceMetadataHandler` serves Protected Resource Metadata at `/.well-known/oauth-protected-resource` (plus `/mcp` and `/sse` path-scoped aliases).
+- **RFC 8414 & RFC 9207:** `/.well-known/oauth-authorization-server` advertises endpoints and `/authorize` includes `iss` on redirects.
+- **RFC 7591 & Live CIMD:** `POST /api/oauth/register` handles public Dynamic Client Registration, while HTTPS `client_id` URLs resolve live through `SafeHTTPClient()` with strict `redirect_uri` verification.
+- **RFC 7636 & RFC 8707:** Enforces mandatory PKCE `S256` on `/api/oauth/token` and validates `aud` resource claims via `oauthex.MatchesResource`.
+- **SSRF Defense:** `SafeHTTPClient()` blocks loopback, RFC 1918 private, link-local, multicast, and unspecified IP addresses in `DialContext`, allows HTTPS-only redirects, and caps metadata payloads at 64 KiB.
 
 ---
 
@@ -87,6 +92,6 @@ The server acts as both an **OAuth 2.1 Resource Server** and an **Authorization 
 
 Authentication (verifying identity) is decoupled from Authorization (verifying tool permissions):
 
-1. **Ingress Claims Injection:** `RequireBearer` parses the Bearer JWT, validates its HMAC signature and expiration, and injects the parsed `jwt.MapClaims` into the Go `context.Context` via `ContextWithClaims(r.Context(), claims)`.
-2. **Generic Scope Decorators:** Individual tool handlers wrap execution logic using `RequireScope[In, Out](requiredScope, handler)`.
-3. **Execution Boundary:** When an unprivileged caller attempts to execute a restricted tool (e.g. calling `admin_purge_cache` with only `tools:read`), `RequireScope` intercepts the call, halts execution before touching application business logic, and emits an actionable `CallToolResult{IsError: true}` payload.
+1. **Ingress Verification:** `sdkauth.RequireBearerToken` invokes `AuthServer.VerifyToken`, validates HS256 JWT v5 signatures, expiration, and RFC 8707 audience claims, and stores `*sdkauth.TokenInfo` in `context.Context`.
+2. **Generic Scope Decorators:** Privileged tool handlers wrap business logic with `RequireScope[In, Out](requiredScope, handler)`.
+3. **Execution Boundary:** When an unprivileged caller invokes a restricted tool (for example, calling `admin_purge_cache` with only `tools:read`), `RequireScope` halts execution before touching handler logic and returns an actionable `CallToolResult{IsError: true}` response.

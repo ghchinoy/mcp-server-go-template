@@ -16,7 +16,7 @@ The MCP client ecosystem spans two transport generations:
 
 ```go
 func (h *McpMultiplexerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-    if strings.EqualFold(r.Header.Get("X-Mcp-Force-Sse"), "true") {
+    if r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("X-Mcp-Force-Sse"), "true") {
         h.sseHandler.ServeHTTP(w, r)
         return
     }

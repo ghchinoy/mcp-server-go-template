@@ -9,17 +9,17 @@ metadata:
 
 # MCP Go Scaffolder
 
-Scaffolds and customizes high-performance, production-ready Go Model Context Protocol (MCP) servers conforming to Go SDK v1.9.1 and the MCP `2026-07-28` stateless specification.
+Scaffolds and customizes production Go Model Context Protocol (MCP) servers on `github.com/modelcontextprotocol/go-sdk` v1.9.1 and the MCP `2026-07-28` specification.
 
 ## The Five Production Pillars
 
 Every Go MCP server constructed by this skill enforces five architectural pillars:
 
-1. **Dual-Transport Ingress (`multiplexer.go`):** Exposes `/mcp` as the canonical Streamable HTTP endpoint alongside `/sse` and `/` aliases, supporting MCP `2026-07-28` stateless clients and legacy SSE clients during the SEP-2596 deprecation window.
-2. **Stateless Serverless Resilience:** Enables `Stateless: true`, `PropagateRequestCancellation: true`, `StreamKeepAlive`, and redacted `OnRequestSummary` callbacks in `StreamableHTTPOptions`. Cold starts and instance scaling on Cloud Run or AWS ECS never drop active sessions or return `404 session not found`.
-3. **Zero-Trust Identity & SSRF Defense (`auth.go`):** Uses `go-sdk/auth` (`RequireBearerToken`, `ProtectedResourceMetadataHandler`) and `go-sdk/oauthex` (`MatchesResource`) for RFC 9728, RFC 8414, RFC 7591 DCR, RFC 8707 audience binding, RFC 9207 `iss` parameters, PKCE S256, and SSRF-safe CIMD metadata resolution via `SafeHTTPClient()`.
-4. **Granular Access-Scoped Tools (`auth.go`):** Tools declare required scopes (`tools:read`, `admin:access`) and complete `ToolAnnotations` (`ReadOnlyHint`, `DestructiveHint`, `IdempotentHint`, `OpenWorldHint`). Generic type-safe decorators (`RequireScope`) check `auth.TokenInfoFromContext` before executing business logic.
-5. **Sub-Millisecond In-Memory Execution & SEP-2549 Caching:** Active tool queries validate stateless HS256 JWT v5 tokens in memory without database roundtrips, while `SetCacheable` sets `ttlMs` and `cacheScope` hints across discovery, list, and resource responses.
+1. **Dual-Transport Ingress (`multiplexer.go`):** Exposes `/mcp` as the canonical Streamable HTTP endpoint alongside `/sse` and `/` aliases, routing SEP-2243 `MCP-Protocol-Version` headers to Streamable HTTP while restricting `X-Mcp-Force-Sse` to `GET` requests so Streamable-HTTP POST handshakes are never misrouted.
+2. **Stateless Serverless Resilience:** Enables `Stateless: true`, `PropagateRequestCancellation: true`, `StreamKeepAlive`, and redacted `OnRequestSummary` callbacks in `StreamableHTTPOptions` so Cloud Run, AWS ECS, or Fly.io deployments survive cold starts and container recycling without `404 session not found` errors.
+3. **Zero-Trust Identity & SSRF Defense (`auth.go`):** Uses `go-sdk/auth` (`RequireBearerToken`, `ProtectedResourceMetadataHandler`) and `go-sdk/oauthex` (`MatchesResource`) for RFC 9728, RFC 8414, RFC 7591 DCR, RFC 8707 audience binding, RFC 9207 `iss` parameters, mandatory PKCE S256, and SSRF-safe CIMD resolution via `SafeHTTPClient()`.
+4. **Granular Access-Scoped Tools (`auth.go`):** Tools declare explicit scopes (`tools:read`, `admin:access`) and complete `ToolAnnotations` (`ReadOnlyHint`, `DestructiveHint`, `IdempotentHint`, `OpenWorldHint`). Generic type-safe decorators (`RequireScope`) inspect `auth.TokenInfoFromContext` before executing tool handlers.
+5. **Sub-Millisecond Execution & SEP-2549 Caching:** Active tool queries verify stateless HS256 JWT v5 tokens in memory without database roundtrips, while `SetCacheable` emits `ttlMs` and `cacheScope` freshness hints across discovery, list, and resource responses.
 
 ---
 
@@ -29,11 +29,12 @@ Follow these steps when creating or customizing a Go MCP server:
 
 ### 1. Gather Tool & Domain Requirements
 Identify:
-- **Tool Names & Functions:** What actions should the LLM invoke?
-- **Argument Schemas:** What inputs are required or optional?
-- **Read/Write Behavior:** Set `ReadOnlyHint`, `DestructiveHint`, `IdempotentHint`, and `OpenWorldHint` explicitly.
-- **Resources & Completions:** Identify dynamic URI templates (`AddResourceTemplate`) and autocompletion targets (`CompletionHandler`).
-- **Authentication Strategy:** Local/No-Auth (`DISABLE_AUTH=true`), Bearer JWT, or Full OAuth 2.1 with `PUBLIC_BASE_URL`.
+- **Tool Names & Functions:** Actions the assistant invokes.
+- **Argument Schemas:** Required and optional inputs.
+- **Explicit Risk Boundaries (`ToolAnnotations`):** Set `ReadOnlyHint`, `DestructiveHint`, `IdempotentHint`, and `OpenWorldHint` explicitly on every tool. Omitted `DestructiveHint` and `OpenWorldHint` fields default to `true` under the MCP specification.
+- **Resources & Completions:** Dynamic RFC 6570 URI templates (`AddResourceTemplate`) and prefix autocompletion targets (`CompletionHandler`).
+- **Authentication Strategy:** Local bypass (`DISABLE_AUTH=true`), Bearer JWT, or full OAuth 2.1 with `PUBLIC_BASE_URL`.
+- **Streaming Timeout Budget:** For pure stateless POST servers, `http.Server.WriteTimeout: 60s` bounds request duration. If the server holds long-lived legacy SSE streams, `subscriptions/listen` streams, or streaming A2A tasks open past 60 seconds, keep `WriteTimeout: 0` and rely on `ReadHeaderTimeout`, `IdleTimeout`, `PropagateRequestCancellation`, and `StreamKeepAlive`.
 
 ### 2. Define Typed Structs with `jsonschema` Tags
 Define argument structs using standard Go types and `jsonschema` struct tags. The SDK infers JSON Schema 2020-12 definitions from these tags and caches them via `ServerOptions.SchemaCache`:
@@ -71,7 +72,7 @@ func queryDataHandler(ctx context.Context, req *mcp.CallToolRequest, args QueryD
 ```
 
 ### 4. Register Tools, Templates & Completions in `mcp.go`
-Use `mcp.AddTool` with explicit annotations and icons, and omit the SEP-2577 deprecated MCP `logging` capability in favor of structured `log/slog`:
+Use `mcp.AddTool` with explicit annotations and icons, configure `SetCacheable`, and pass `Capabilities: &mcp.ServerCapabilities{}` to omit the SEP-2577 deprecated MCP `logging` capability in favor of structured `log/slog`:
 
 ```go
 mcp.AddTool(server, &mcp.Tool{
@@ -90,9 +91,9 @@ mcp.AddTool(server, &mcp.Tool{
 
 ### 5. Generate Integration Tests
 Create integration tests in `main_test.go` using `httptest.NewServer`, `mcp.StreamableClientTransport` (with `DisableStandaloneSSE: true`), and `mcp.NewClient` to verify:
-- Tool listing, annotations, and icons (`cs.ListTools`)
+- Tool listing, complete annotations, and icons (`cs.ListTools`)
 - Resource templates (`cs.ListResourceTemplates`, `cs.ReadResource`) and argument completions (`cs.Complete`)
-- Argument validation, RFC 9728 / RFC 8707 auth gates, and `RequireScope` boundaries
+- Argument validation, RFC 9728 / RFC 8707 auth gates, SSRF blocking, and `RequireScope` boundaries
 
 ### 6. Verify & Audit
 Run the verification suite:
@@ -112,6 +113,6 @@ Package the operational Go MCP server as an **[Agent Plugin](https://agent-plugi
 ---
 
 ## References & Playbooks
-- `references/architecture-pillars.md`: Technical analysis of the production pillars.
-- `references/persistence-adapter-guide.md`: Connecting Firestore, PostgreSQL, or Redis for multi-instance OAuth code storage.
-- `references/scope-gating-playbook.md`: Implementing granular ACL scope gating per tool.
+- `references/architecture-pillars.md`: Technical guide to the five production pillars.
+- `references/persistence-adapter-guide.md`: Connecting Firestore or Redis for multi-instance OAuth code, DCR client, and revocation storage.
+- `references/scope-gating-playbook.md`: Implementing granular per-tool scope gating with `go-sdk/auth.TokenInfo` and `RequireScope`.

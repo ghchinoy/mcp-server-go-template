@@ -148,6 +148,36 @@ func TestMCPServer_StreamableHTTP(t *testing.T) {
 	}
 }
 
+func TestMultiplexer_ForceSSEHeaderGETOnly(t *testing.T) {
+	var sseCalls, streamableCalls int
+	mux := &McpMultiplexerHandler{
+		sseHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			sseCalls++
+			w.WriteHeader(http.StatusOK)
+		}),
+		streamableHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			streamableCalls++
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+
+	// GET with X-Mcp-Force-Sse routes to legacy SSE.
+	getReq := httptest.NewRequest(http.MethodGet, "/sse", nil)
+	getReq.Header.Set("X-Mcp-Force-Sse", "true")
+	mux.ServeHTTP(httptest.NewRecorder(), getReq)
+	if sseCalls != 1 || streamableCalls != 0 {
+		t.Errorf("ServeHTTP(GET /sse, X-Mcp-Force-Sse=true) routed sse=%d streamable=%d, want 1 and 0", sseCalls, streamableCalls)
+	}
+
+	// POST with X-Mcp-Force-Sse and no query sessionId routes to Streamable HTTP.
+	postReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	postReq.Header.Set("X-Mcp-Force-Sse", "true")
+	mux.ServeHTTP(httptest.NewRecorder(), postReq)
+	if sseCalls != 1 || streamableCalls != 1 {
+		t.Errorf("ServeHTTP(POST /mcp, X-Mcp-Force-Sse=true) routed sse=%d streamable=%d, want 1 and 1", sseCalls, streamableCalls)
+	}
+}
+
 func TestMCPServer_LegacySSE(t *testing.T) {
 	logger := testLogger()
 	mcpServer := NewMCPServer(logger)

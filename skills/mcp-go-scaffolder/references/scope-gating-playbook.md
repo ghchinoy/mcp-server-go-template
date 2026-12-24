@@ -1,56 +1,73 @@
 # Granular Scope Gating Playbook
 
-This playbook explains how to enforce granular per-tool permissions in Go MCP servers.
+This playbook explains how to enforce per-tool authorization boundaries in Go MCP servers using `go-sdk/auth.TokenInfo` and the generic `RequireScope` decorator in `auth.go`.
 
-## 1. Defining Scopes
+## 1. Defining Scopes by Tool Risk
 
-Assign specific scopes to tools based on sensitivity:
+Assign explicit OAuth scopes to tools based on mutation risk and upstream cost:
 
-| Scope | Allowed Actions |
-| :--- | :--- |
-| `tools:read` | Read-only search, metadata lookups, health diagnostics |
-| `tools:write` | Mutating actions, creating records, updating states |
-| `admin:access` | Administrative operations and system introspection |
+| Scope | Allowed Actions | Example Tool |
+| :--- | :--- | :--- |
+| `tools:read` | Read-only lookups, diagnostics, metadata reads | `dictionary_lookup`, `system_info` |
+| `tools:execute` | Standard operational invocations | `echo` |
+| `tools:write` | Data mutations and state updates | `update_record` |
+| `admin:access` | Destructive or privileged administrative actions | `admin_purge_cache` |
 
-## 2. Implementing HTTP Gate Middleware
+## 2. Ingress Verification (`sdkauth.RequireBearerToken`)
+
+`AuthServer.RequireBearer` delegates HTTP bearer validation to `sdkauth.RequireBearerToken(a.VerifyToken, ...)`. When a valid HS256 JWT v5 passes signature, expiration, and RFC 8707 audience checks, the SDK attaches `*sdkauth.TokenInfo` (holding `UserID`, `Scopes`, and `Expiration`) to the request context.
+
+## 3. Generic Per-Tool Decorator (`RequireScope`)
+
+Wrap restricted tool handlers at registration time instead of repeating permission checks inside business logic:
 
 ```go
-func gate(requiredScope string, next http.Handler) http.Handler {
-    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-        tokenStr := extractToken(r)
-        claims, err := parseClaims(tokenStr)
-        if err != nil {
-            http.Error(w, "Unauthorized: invalid token", http.StatusUnauthorized)
-            return
+func RequireScope[In, Out any](
+    requiredScope string,
+    handler func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, Out, error),
+) func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, Out, error) {
+    return func(ctx context.Context, req *mcp.CallToolRequest, args In) (*mcp.CallToolResult, Out, error) {
+        authorized := tokenInfoHasScope(sdkauth.TokenInfoFromContext(ctx), requiredScope)
+        if !authorized {
+            if claims, ok := ClaimsFromContext(ctx); ok {
+                authorized = HasScope(claims, requiredScope)
+            }
         }
-
-        scopes, ok := claims["scopes"].([]interface{})
-        if !ok || !containsScope(scopes, requiredScope) {
-            w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer error="insufficient_scope", scope="%s"`, requiredScope))
-            http.Error(w, "Forbidden: insufficient permissions", http.StatusForbidden)
-            return
+        if !authorized {
+            var zeroOut Out
+            return &mcp.CallToolResult{
+                Content: []mcp.Content{
+                    &mcp.TextContent{
+                        Text: fmt.Sprintf(
+                            "Permission Denied: Caller lacks required OAuth scope %q. "+
+                                "Upgrade permissions at the authorization portal or request this scope from your administrator.",
+                            requiredScope,
+                        ),
+                    },
+                },
+                IsError: true,
+            }, zeroOut, nil
         }
-
-        next.ServeHTTP(w, r)
-    })
+        return handler(ctx, req, args)
+    }
 }
 ```
 
-## 3. Dynamic In-Handler Scope Checks
+## 4. Pairing `RequireScope` with Explicit `ToolAnnotations`
 
-For fine-grained control inside individual tool handlers:
+Register privileged tools with both `RequireScope` and explicit `ToolAnnotations` so client UIs display accurate confirmation prompts:
 
 ```go
-func mutateDataHandler(ctx context.Context, req *mcp.CallToolRequest, args MutateArgs) (*mcp.CallToolResult, any, error) {
-    userScopes := getUserScopesFromContext(ctx)
-    if !userScopes["tools:write"] {
-        return &mcp.CallToolResult{
-            Content: []mcp.Content{
-                &mcp.TextContent{Text: "Error: user lacks required scope 'tools:write'."},
-            },
-            IsError: true,
-        }, nil, nil
-    }
-    // Proceed with mutation...
-}
+mcp.AddTool(server, &mcp.Tool{
+    Name:        "admin_purge_cache",
+    Title:       "Purge System Cache",
+    Description: "Flushes runtime cache partitions (requires 'admin:access' scope).",
+    Annotations: &mcp.ToolAnnotations{
+        Title:           "Purge System Cache",
+        ReadOnlyHint:    false,
+        DestructiveHint: boolPtr(true),
+        IdempotentHint:  true,
+        OpenWorldHint:   boolPtr(false),
+    },
+}, RequireScope("admin:access", adminPurgeCacheHandler))
 ```

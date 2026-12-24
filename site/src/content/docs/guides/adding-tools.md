@@ -1,11 +1,11 @@
 ---
-title: Adding Tools & Schemas
-description: Defining type-safe MCP tools, jsonschema struct tags, and dual-emit output.
+title: Adding Tools, Templates & Completions
+description: Defining type-safe MCP tools with explicit ToolAnnotations, dual-emit output, resource templates, and completions.
 ---
 
 ## 1. Defining Argument Structs
 
-In Go, define your tool arguments using standard Go structs with `jsonschema` tags:
+Define tool arguments using Go structs with `jsonschema` tags:
 
 ```go
 type QueryDatabaseArgs struct {
@@ -15,11 +15,11 @@ type QueryDatabaseArgs struct {
 }
 ```
 
-The Go SDK automatically inspects these struct tags to generate OpenAPI/JSON Schema metadata for connecting LLMs.
+The Go SDK infers JSON Schema 2020-12 definitions from these struct tags and caches them via `ServerOptions.SchemaCache`.
 
-## 2. Implementing the Handler
+## 2. Implementing the Dual-Emit Handler
 
-Tool handlers must conform to the standard signature:
+Tool handlers return human-readable Markdown in `Content` alongside a typed result struct for `StructuredContent`:
 
 ```go
 func queryDatabaseHandler(ctx context.Context, req *mcp.CallToolRequest, args QueryDatabaseArgs) (*mcp.CallToolResult, *QueryDatabaseResult, error) {
@@ -34,7 +34,6 @@ func queryDatabaseHandler(ctx context.Context, req *mcp.CallToolRequest, args Qu
 
     result := &QueryDatabaseResult{ ... }
 
-    // Dual-Emit: Markdown for general LLMs + typed JSON struct for programmatic agents
     return &mcp.CallToolResult{
         Content: []mcp.Content{
             &mcp.TextContent{Text: formatMarkdown(result)},
@@ -43,15 +42,25 @@ func queryDatabaseHandler(ctx context.Context, req *mcp.CallToolRequest, args Qu
 }
 ```
 
-## 3. Registering the Tool in `mcp.go`
+## 3. Registering the Tool with Complete `ToolAnnotations`
 
-Use `mcp.AddTool` to register your tool with human-readable titles, descriptions, and read-only annotations:
+Use `mcp.AddTool` and set all four `ToolAnnotations` hints explicitly (`DestructiveHint` and `OpenWorldHint` default to `true` when omitted):
 
 ```go
 mcp.AddTool(server, &mcp.Tool{
     Name:        "query_database",
     Title:       "Query Database",
     Description: "Executes structured queries against the operational datastore.",
-    Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+    Annotations: &mcp.ToolAnnotations{
+        Title:           "Query Database",
+        ReadOnlyHint:    true,
+        DestructiveHint: boolPtr(false),
+        IdempotentHint:  true,
+        OpenWorldHint:   boolPtr(false),
+    },
 }, queryDatabaseHandler)
 ```
+
+## 4. Adding Resource Templates & Completions
+
+Register RFC 6570 URI templates with `server.AddResourceTemplate` (such as `lexicon://word/{word}` in `mcp.go`), wire prefix autocompletion in `ServerOptions.CompletionHandler`, and configure per-resource freshness hints (`ttlMs` and `cacheScope`) in `ServerOptions.SetCacheable`.

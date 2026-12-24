@@ -1,18 +1,30 @@
 # 🚀 MCP Server Go Template
 
-A production-grade, dual-transport, zero-trust **Model Context Protocol (MCP)** server starter template in Go, powered by the official `github.com/modelcontextprotocol/go-sdk` v1.9.1 and targeting the **MCP `2026-07-28` specification**.
+A deployable, dual-transport, zero-trust **Model Context Protocol (MCP)** server starter template in Go, built on **Go 1.27.5**, `github.com/modelcontextprotocol/go-sdk` v1.9.1, and the **MCP `2026-07-28` specification**.
 
 Designed for serverless platforms (Google Cloud Run, AWS ECS, Fly.io, Kubernetes), this template supports Cursor, Claude Desktop, OpenCode, Gemini Spark, Antigravity Desktop, and the `agy` CLI out of the box.
 
 ---
 
+## 🎯 Why Use This Template Beyond `go-sdk`?
+
+The official `modelcontextprotocol/go-sdk` supplies the wire protocol, transport handlers, and resource-server bearer verification. Turning that library into a cloud-ready service still requires wiring authentication, ingress routing, per-tool access control, container hardening, and verification gates. This template ships that service shell ready to clone and deploy:
+
+* **Runnable OAuth 2.1 Public Authorization Server + SSRF-Safe CIMD (`auth.go`):** Pairs `go-sdk/auth` and `go-sdk/oauthex` resource-server validation with a complete authorization server (`/api/oauth/register` RFC 7591 DCR, `/authorize` with PKCE S256, RFC 8252 loopback matching, RFC 9207 `iss`, live SSRF-safe CIMD resolution via `SafeHTTPClient()`, `/api/oauth/token` with RFC 8707 audience binding, and a local `token` CLI subcommand).
+* **Per-Tool Least-Privilege Access Control (`RequireScope`):** `go-sdk/auth.RequireBearerToken` gates at the HTTP route level. Generic `RequireScope[In, Out any]` decorators read `auth.TokenInfoFromContext` to enforce distinct scopes per tool over a single multiplexed endpoint.
+* **Production Dual-Transport Ingress (`multiplexer.go`):** Exposes `/mcp` as the canonical Streamable HTTP endpoint alongside `/sse` and `/` aliases, routing SEP-2243 `MCP-Protocol-Version` headers to stateless Streamable HTTP while restricting `X-Mcp-Force-Sse` to `GET` requests so edge proxies like Google Front End (GFE) never break Streamable-HTTP POST handshakes.
+* **Hardened Cloud Runtime & CI:** Includes a multi-stage non-root `Dockerfile`, `http.NewCrossOriginProtection()`, `log/slog`, redacted `OnRequestSummary` telemetry, graceful `SIGTERM` shutdown, and GitHub Actions running `go vet`, `-race`, `govulncheck`, and `npm audit`.
+* **Agent Plugin & Scaffolder Skill:** Packages `plugin.json`, `mcp.json`, and `skills/mcp-go-scaffolder/SKILL.md` so AI coding assistants can add typed tools, resource templates, completions, and tests autonomously.
+
+---
+
 ## 🌟 The Five Production Pillars
 
-1. **Dual-Transport Ingress (`multiplexer.go`):** Exposes `/mcp` as the canonical Streamable HTTP endpoint alongside `/sse` and `/` aliases, bridging stateless MCP `2026-07-28` clients and legacy Server-Sent Events (SSE) clients during the SEP-2596 deprecation window.
-2. **Stateless Serverless Resilience:** Configures `Stateless: true`, `PropagateRequestCancellation: true`, `StreamKeepAlive`, and redacted `OnRequestSummary` callbacks in `StreamableHTTPOptions` so requests survive Cloud Run cold starts and instance recycling without `404 session not found` errors.
-3. **Zero-Trust OAuth 2.1 & SSRF Defense (`auth.go`):** Uses the official `go-sdk/auth` and `go-sdk/oauthex` packages for RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration (DCR), RFC 8707 Resource Indicators, RFC 9207 `iss` responses, PKCE S256, and SSRF-safe Client ID Metadata Document (CIMD) resolution via `SafeHTTPClient()`.
-4. **Granular Access-Scoped Tools (`auth.go`):** Tools declare explicit required scopes (`tools:read`, `admin:access`) and complete `ToolAnnotations` (`ReadOnlyHint`, `DestructiveHint`, `IdempotentHint`, `OpenWorldHint`). Generic type-safe decorators (`RequireScope`) read `auth.TokenInfoFromContext` to enforce least privilege per tool.
-5. **Sub-Millisecond In-Memory Execution & SEP-2549 Caching:** Active tool calls verify stateless HS256 JWT v5 tokens in memory without database roundtrips, while `SetCacheable` emits `ttlMs` and `cacheScope` hints for `server/discover`, list responses, and resource reads.
+1. **Dual-Transport Ingress (`multiplexer.go`):** Serves Streamable HTTP (`MCP 2026-07-28`) and legacy Server-Sent Events (SSE) from `/mcp`, `/sse`, and `/` behind `http.NewCrossOriginProtection()`.
+2. **Stateless Serverless Resilience:** Configures `Stateless: true`, `PropagateRequestCancellation: true`, `StreamKeepAlive`, and redacted `OnRequestSummary` callbacks in `StreamableHTTPOptions` so requests survive Cloud Run cold starts and container recycling without `404 session not found` errors.
+3. **Zero-Trust OAuth 2.1 & SSRF Defense (`auth.go`):** Implements RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 DCR, RFC 8707 Resource Indicators, RFC 9207 `iss` responses, mandatory PKCE S256, and SSRF-safe CIMD metadata resolution.
+4. **Granular Access-Scoped Tools (`auth.go`):** Pairs explicit `ToolAnnotations` (`ReadOnlyHint`, `DestructiveHint`, `IdempotentHint`, `OpenWorldHint`) with generic `RequireScope` decorators.
+5. **Sub-Millisecond Execution & SEP-2549 Caching (`mcp.go`):** Verifies stateless HS256 JWT v5 tokens in memory without database roundtrips, caches JSON Schema 2020-12 reflection via `SchemaCache`, and emits `ttlMs` and `cacheScope` freshness hints via `SetCacheable`.
 
 ---
 
@@ -30,7 +42,7 @@ cd mcp-server-go-template
 go run .
 ```
 
-The server starts on `http://localhost:8080`:
+The server listens on `http://localhost:8080`:
 * **Canonical MCP Endpoint (Streamable HTTP):** `http://localhost:8080/mcp`
 * **Legacy SSE Alias:** `http://localhost:8080/sse`
 * **Protected Resource Metadata (RFC 9728):** `http://localhost:8080/.well-known/oauth-protected-resource`
@@ -41,11 +53,11 @@ The server starts on `http://localhost:8080`:
 ```bash
 make token UID=developer@example.com
 
-# Or include privileged admin scope:
+# Include privileged admin scope:
 go run . token admin@example.com --scope admin:access
 ```
 
-### 3. Run Test Suite
+### 3. Run the Test Suite
 ```bash
 make test
 ```
@@ -157,7 +169,7 @@ Or with a specific objective:
 
 ### What the Assistant Does
 1. Gathers your custom tool names, parameters, and database or API integrations.
-2. Generates typed Go argument structs with `jsonschema` annotations and complete `ToolAnnotations`.
+2. Generates typed Go argument structs with `jsonschema` annotations and explicit `ToolAnnotations`.
 3. Implements dual-emit handlers (Markdown text and typed JSON structures).
 4. Wires stateless Streamable HTTP, SEP-2549 caching, resource templates, and completions.
 5. Writes integration tests in `main_test.go` using `StreamableClientTransport` and verifies with `go test -race ./...`.
@@ -166,14 +178,7 @@ For multi-plugin packaging and marketplace indexing, refer to the [`agent-plugin
 
 ---
 
-## 🧠 Bundled Agent Skill
+## 📄 Release History & License
 
-This repository includes an Agent Skill conforming to [agentskills.io](https://agentskills.io):
-* **Location:** `skills/mcp-go-scaffolder/SKILL.md`
-* **Purpose:** Instructs AI coding agents on customizing tool schemas, integrating database adapters (Firestore, PostgreSQL, Redis), and auditing OAuth 2.1 security.
-
----
-
-## 📄 License
-
-Apache-2.0 License. See [LICENSE](LICENSE) for details.
+* Release history lives in [CHANGELOG.md](CHANGELOG.md).
+* Licensed under Apache-2.0. See [LICENSE](LICENSE) for details.
