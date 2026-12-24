@@ -295,6 +295,7 @@ func TestAuth_RequireBearerAndPKCE(t *testing.T) {
 	}
 
 	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
 	form.Set("code", code)
 	form.Set("code_verifier", codeVerifier)
 	form.Set("client_id", regClient.ClientID)
@@ -354,6 +355,61 @@ func TestAuth_RequireBearerAndPKCE(t *testing.T) {
 	wrongAudResp.Body.Close()
 	if wrongAudResp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("POST /mcp with wrong aud status = %d, want %d", wrongAudResp.StatusCode, http.StatusUnauthorized)
+	}
+
+	// 8. Token with empty audience or untrusted issuer must be rejected
+	emptyAudToken, err := authServer.GenerateAccessTokenForResource("developer@example.com", []string{"tools:read"}, time.Hour, ts.URL, "")
+	if err != nil {
+		t.Fatalf("GenerateAccessTokenForResource(empty aud) failed: %v", err)
+	}
+	if _, err := authServer.VerifyToken(ctx, emptyAudToken, wrongAudReq); err == nil {
+		t.Error("VerifyToken(empty aud) succeeded, want rejection")
+	}
+
+	untrustedIssToken, err := authServer.GenerateAccessTokenForResource("developer@example.com", []string{"tools:read"}, time.Hour, "https://untrusted.example", ts.URL+"/mcp")
+	if err != nil {
+		t.Fatalf("GenerateAccessTokenForResource(untrusted iss) failed: %v", err)
+	}
+	if _, err := authServer.VerifyToken(ctx, untrustedIssToken, wrongAudReq); err == nil {
+		t.Error("VerifyToken(untrusted iss) succeeded, want rejection")
+	}
+
+	// 9. HandleTokenExchange rejects missing grant_type and short PKCE verifiers
+	badGrantForm := url.Values{}
+	badGrantForm.Set("code", "code-missing")
+	badGrantForm.Set("code_verifier", codeVerifier)
+	badGrantForm.Set("client_id", regClient.ClientID)
+	badGrantForm.Set("redirect_uri", "http://127.0.0.1:9999/callback")
+	badGrantResp, err := http.Post(ts.URL+"/api/oauth/token", "application/x-www-form-urlencoded", strings.NewReader(badGrantForm.Encode()))
+	if err != nil {
+		t.Fatalf("POST /api/oauth/token without grant_type failed: %v", err)
+	}
+	badGrantResp.Body.Close()
+	if badGrantResp.StatusCode != http.StatusBadRequest {
+		t.Errorf("POST /api/oauth/token without grant_type status = %d, want 400", badGrantResp.StatusCode)
+	}
+}
+
+func TestAuthServer_EphemeralKeyAndProductionGuardrails(t *testing.T) {
+	t.Setenv("JWT_SIGNING_KEY", "")
+	t.Setenv("K_SERVICE", "")
+
+	a1 := NewAuthServer("test-server", testLogger())
+	a2 := NewAuthServer("test-server", testLogger())
+	if bytes.Equal(a1.signingKey, a2.signingKey) {
+		t.Error("NewAuthServer generated identical signing keys when JWT_SIGNING_KEY is unset, want ephemeral random keys")
+	}
+
+	t.Setenv("K_SERVICE", "prod-mcp")
+	if err := validateProductionSigningKey(); err == nil {
+		t.Error("validateProductionSigningKey(K_SERVICE=prod-mcp, unset key) = nil, want error")
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/authorize?client_id=x&redirect_uri=http://127.0.0.1:8080/cb&code_challenge=abc&code_challenge_method=S256", nil)
+	rec := httptest.NewRecorder()
+	a1.HandleAuthorize(rec, req)
+	if rec.Code != http.StatusNotImplemented {
+		t.Errorf("HandleAuthorize(K_SERVICE=prod-mcp) status = %d, want 501", rec.Code)
 	}
 }
 

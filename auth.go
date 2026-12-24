@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -24,12 +26,15 @@ import (
 )
 
 const (
-	defaultDevSigningKey   = "template-development-signing-key-32bytes!"
+	minSigningKeyBytes     = 32
+	minPKCEVerifierLen     = 43
+	maxPKCEVerifierLen     = 128
 	defaultTokenClockSkew  = 30 * time.Second
 	defaultAuthCodeTTL     = 5 * time.Minute
 	defaultAccessTokenTTL  = 1 * time.Hour
 	maxRegisteredClients   = 4096
 	maxPendingAuthCodes    = 4096
+	maxCachedBearerHosts   = 64
 	protectedResourcePath  = "/.well-known/oauth-protected-resource"
 	authServerMetadataPath = "/.well-known/oauth-authorization-server"
 )
@@ -80,7 +85,21 @@ type AccessTokenClaims struct {
 	TokenType string   `json:"type,omitempty"`
 }
 
+// validateProductionSigningKey enforces that managed Cloud Run deployments
+// (K_SERVICE != "") configure an explicit, high-entropy JWT_SIGNING_KEY.
+func validateProductionSigningKey() error {
+	if strings.TrimSpace(os.Getenv("K_SERVICE")) == "" {
+		return nil
+	}
+	if len(os.Getenv("JWT_SIGNING_KEY")) < minSigningKeyBytes {
+		return fmt.Errorf("JWT_SIGNING_KEY must be set to at least %d bytes when running in production (K_SERVICE is set)", minSigningKeyBytes)
+	}
+	return nil
+}
+
 // NewAuthServer creates an AuthServer configured from environment variables.
+// When JWT_SIGNING_KEY is unset during local development, a process-ephemeral
+// 32-byte cryptographically random key is generated (never a hardcoded secret).
 func NewAuthServer(serverName string, logger *slog.Logger) *AuthServer {
 	if logger == nil {
 		logger = slog.Default()
@@ -88,8 +107,11 @@ func NewAuthServer(serverName string, logger *slog.Logger) *AuthServer {
 
 	signingKey := []byte(os.Getenv("JWT_SIGNING_KEY"))
 	if len(signingKey) == 0 {
-		signingKey = []byte(defaultDevSigningKey)
-		logger.Warn("JWT_SIGNING_KEY is unset; using development fallback signing key (set a 32+ byte secret in production)")
+		signingKey = make([]byte, minSigningKeyBytes)
+		if _, err := rand.Read(signingKey); err != nil {
+			panic(fmt.Errorf("generating ephemeral JWT signing key: %w", err))
+		}
+		logger.Warn("JWT_SIGNING_KEY is unset; generated ephemeral per-process signing key (set a 32+ byte secret so CLI tokens match the server)")
 	}
 
 	publicBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")), "/")
@@ -106,8 +128,8 @@ func NewAuthServer(serverName string, logger *slog.Logger) *AuthServer {
 	}
 }
 
-// SetTrustedProxyHops configures the right-to-left X-Forwarded-For hop count
-// used when enriching OAuth security logs with remoteIP.
+// SetTrustedProxyHops configures the right-to-left X-Forwarded-For and
+// X-Forwarded-Host hop count used for security logs and base URL derivation.
 func (a *AuthServer) SetTrustedProxyHops(hops int) {
 	if hops < 0 {
 		hops = 0
@@ -117,24 +139,29 @@ func (a *AuthServer) SetTrustedProxyHops(hops int) {
 	a.mu.Unlock()
 }
 
-func (a *AuthServer) reqLogger(r *http.Request) *slog.Logger {
+func (a *AuthServer) proxyHops() int {
 	a.mu.RLock()
 	hops := a.trustedProxyHops
 	a.mu.RUnlock()
+	return hops
+}
+
+func (a *AuthServer) reqLogger(r *http.Request) *slog.Logger {
 	return telemetry.RequestLogger(r,
 		telemetry.WithBaseLogger(a.logger),
-		telemetry.WithTrustedProxyHops(hops),
+		telemetry.WithTrustedProxyHops(a.proxyHops()),
 	)
 }
 
 func (a *AuthServer) baseURL(r *http.Request) string {
-	return authutil.RequestBaseURL(r, a.publicBaseURL)
+	return authutil.RequestBaseURLWithProxyHops(r, a.publicBaseURL, a.proxyHops())
 }
 
 // ── Ingress Middleware: Official go-sdk/auth Stateless JWT Validation ───────
 
 // VerifyToken implements sdkauth.TokenVerifier for HMAC-SHA256 Bearer JWTs,
-// enforcing signing method pinning, expiration, and RFC 8707 audience binding.
+// enforcing signing method pinning, expiration, token type ("access"), trusted
+// issuer, and mandatory RFC 8707 audience binding.
 func (a *AuthServer) VerifyToken(_ context.Context, tokenStr string, req *http.Request) (*sdkauth.TokenInfo, error) {
 	claims := &AccessTokenClaims{}
 	token, err := jwt.ParseWithClaims(
@@ -160,17 +187,48 @@ func (a *AuthServer) VerifyToken(_ context.Context, tokenStr string, req *http.R
 		)
 		return nil, fmt.Errorf("%w: access token is missing exp claim", sdkauth.ErrInvalidToken)
 	}
+	if claims.TokenType != "access" {
+		a.reqLogger(req).Warn("access token rejected",
+			"event", "auth_rejected",
+			"reason", "invalid_token_type",
+		)
+		return nil, fmt.Errorf("%w: token type must be access", sdkauth.ErrInvalidToken)
+	}
 
-	// Enforce RFC 8707 Resource Indicators when an audience claim is present on the token.
-	if len(claims.Audience) > 0 && req != nil {
-		baseURL := a.baseURL(req)
-		if !authutil.MatchesAnyResource(claims.Audience, baseURL+"/mcp", baseURL+"/sse", baseURL) {
-			a.reqLogger(req).Warn("access token audience mismatch",
-				"event", "auth_rejected",
-				"reason", "audience_mismatch",
-			)
-			return nil, fmt.Errorf("%w: token audience does not match this MCP resource", sdkauth.ErrInvalidToken)
-		}
+	baseURL := ""
+	if req != nil {
+		baseURL = a.baseURL(req)
+	}
+
+	// Enforce issuer matches either this server's canonical base URL or serverName (CLI tokens).
+	validIssuer := claims.Issuer != "" && (claims.Issuer == a.serverName || (baseURL != "" && claims.Issuer == baseURL))
+	if !validIssuer {
+		a.reqLogger(req).Warn("access token issuer mismatch",
+			"event", "auth_rejected",
+			"reason", "issuer_mismatch",
+		)
+		return nil, fmt.Errorf("%w: token issuer is not trusted", sdkauth.ErrInvalidToken)
+	}
+
+	// Enforce mandatory RFC 8707 audience binding (empty aud claims are rejected).
+	if len(claims.Audience) == 0 {
+		a.reqLogger(req).Warn("access token missing audience",
+			"event", "auth_rejected",
+			"reason", "missing_audience",
+		)
+		return nil, fmt.Errorf("%w: access token is missing aud claim", sdkauth.ErrInvalidToken)
+	}
+
+	allowedResources := []string{a.serverName}
+	if baseURL != "" {
+		allowedResources = append(allowedResources, baseURL+"/mcp", baseURL+"/sse", baseURL)
+	}
+	if !authutil.MatchesAnyResource(claims.Audience, allowedResources...) {
+		a.reqLogger(req).Warn("access token audience mismatch",
+			"event", "auth_rejected",
+			"reason", "audience_mismatch",
+		)
+		return nil, fmt.Errorf("%w: token audience does not match this MCP resource", sdkauth.ErrInvalidToken)
 	}
 
 	scopes := extractScopes(claims)
@@ -208,6 +266,7 @@ func extractScopes(claims *AccessTokenClaims) []string {
 
 // RequireBearer gates downstream HTTP handlers behind official go-sdk/auth
 // Bearer token verification with RFC 9728 WWW-Authenticate challenges.
+// Prebuilds and caches per-baseURL handlers to avoid per-request allocations.
 //
 // Per OAuth 2.1, bearer tokens are accepted exclusively in the Authorization header
 // (query-string token parameters are intentionally rejected).
@@ -220,12 +279,31 @@ func (a *AuthServer) RequireBearer(next http.Handler) http.Handler {
 		return middleware(next)
 	}
 
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		middleware := sdkauth.RequireBearerToken(a.VerifyToken, &sdkauth.RequireBearerTokenOptions{
-			ResourceMetadataURL: a.baseURL(r) + protectedResourcePath,
+	var (
+		cacheMu sync.RWMutex
+		cache   = make(map[string]http.Handler)
+	)
+	getHandler := func(baseURL string) http.Handler {
+		cacheMu.RLock()
+		h, ok := cache[baseURL]
+		cacheMu.RUnlock()
+		if ok {
+			return h
+		}
+		built := sdkauth.RequireBearerToken(a.VerifyToken, &sdkauth.RequireBearerTokenOptions{
+			ResourceMetadataURL: baseURL + protectedResourcePath,
 			ClockSkew:           defaultTokenClockSkew,
-		})
-		middleware(next).ServeHTTP(w, r)
+		})(next)
+		cacheMu.Lock()
+		if len(cache) < maxCachedBearerHosts {
+			cache[baseURL] = built
+		}
+		cacheMu.Unlock()
+		return built
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		getHandler(a.baseURL(r)).ServeHTTP(w, r)
 	})
 }
 
@@ -367,7 +445,15 @@ func (a *AuthServer) evictAuthCodesIfFullLocked(now time.Time) {
 
 // HandleAuthorize validates the client (DCR or SSRF-safe CIMD), verifies PKCE S256
 // parameters, and issues an ephemeral authorization code with RFC 9207 iss binding.
+//
+// In production (K_SERVICE != ""), demo auto-approval is refused with 501 unless
+// an interactive identity provider and consent UI are wired (or ALLOW_DEMO_AUTHORIZE=true).
 func (a *AuthServer) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
+	if strings.TrimSpace(os.Getenv("K_SERVICE")) != "" && os.Getenv("ALLOW_DEMO_AUTHORIZE") != "true" {
+		http.Error(w, "Interactive user authentication and consent are not configured for production; integrate an identity provider before exposing /authorize", http.StatusNotImplemented)
+		return
+	}
+
 	q := r.URL.Query()
 	clientID := q.Get("client_id")
 	redirectURI := q.Get("redirect_uri")
@@ -394,6 +480,11 @@ func (a *AuthServer) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	if !authutil.ClientAllowsRedirectURI(client.RedirectURIs, redirectURI) {
 		http.Error(w, "redirect_uri is not registered for this client", http.StatusBadRequest)
+		return
+	}
+
+	if resource != "" && !a.isAllowedResource(r, resource) {
+		http.Error(w, "Requested resource is not served by this MCP server", http.StatusBadRequest)
 		return
 	}
 
@@ -431,6 +522,14 @@ func (a *AuthServer) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, parsedRedirect.String(), http.StatusFound)
 }
 
+func (a *AuthServer) isAllowedResource(r *http.Request, resource string) bool {
+	baseURL := a.baseURL(r)
+	if baseURL == "" {
+		return false
+	}
+	return authutil.MatchesAnyResource([]string{resource}, baseURL+"/mcp", baseURL+"/sse", baseURL)
+}
+
 func (a *AuthServer) resolveClient(ctx context.Context, clientID string) (RegisteredClient, error) {
 	a.mu.RLock()
 	client, ok := a.clients[clientID]
@@ -459,11 +558,26 @@ func (a *AuthServer) HandleTokenExchange(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	grantType := r.FormValue("grant_type")
+	if grantType != "authorization_code" {
+		writeOAuthError(w, http.StatusBadRequest, "unsupported_grant_type", "grant_type must be authorization_code")
+		return
+	}
+
 	code := r.FormValue("code")
 	codeVerifier := r.FormValue("code_verifier")
 	redirectURI := r.FormValue("redirect_uri")
 	clientID := r.FormValue("client_id")
 	resource := r.FormValue("resource")
+
+	if code == "" || clientID == "" || redirectURI == "" {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "code, client_id, and redirect_uri are required")
+		return
+	}
+	if len(codeVerifier) < minPKCEVerifierLen || len(codeVerifier) > maxPKCEVerifierLen {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "PKCE code_verifier must be 43 to 128 characters")
+		return
+	}
 
 	a.mu.Lock()
 	authCode, exists := a.authCodes[code]
@@ -476,11 +590,11 @@ func (a *AuthServer) HandleTokenExchange(w http.ResponseWriter, r *http.Request)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "Authorization code invalid or expired")
 		return
 	}
-	if clientID != "" && clientID != authCode.ClientID {
+	if clientID != authCode.ClientID {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "client_id mismatch")
 		return
 	}
-	if redirectURI != "" && !authutil.ValidateRedirectURI(authCode.RedirectURI, redirectURI) {
+	if !authutil.ValidateRedirectURI(authCode.RedirectURI, redirectURI) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "Redirect URI mismatch")
 		return
 	}
@@ -493,9 +607,13 @@ func (a *AuthServer) HandleTokenExchange(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Enforce RFC 8707 resource consistency when supplied at both endpoints.
+	// Enforce RFC 8707 resource consistency and restrict audience to this server.
 	effectiveResource := authCode.Resource
 	if resource != "" {
+		if !a.isAllowedResource(r, resource) {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_target", "Requested resource is not served by this MCP server")
+			return
+		}
 		if effectiveResource != "" && !oauthex.MatchesResource([]string{effectiveResource}, resource) {
 			writeOAuthError(w, http.StatusBadRequest, "invalid_target", "Requested resource does not match authorization grant")
 			return
@@ -541,12 +659,19 @@ func writeOAuthError(w http.ResponseWriter, status int, errCode, errDesc string)
 
 // GenerateAccessToken creates a signed HS256 JWT v5 access token for a specific user ID.
 func (a *AuthServer) GenerateAccessToken(userID string, scopes []string, duration time.Duration) (string, error) {
-	return a.GenerateAccessTokenForResource(userID, scopes, duration, a.serverName, "")
+	resource := a.serverName
+	if a.publicBaseURL != "" {
+		resource = a.publicBaseURL + "/mcp"
+	}
+	return a.GenerateAccessTokenForResource(userID, scopes, duration, a.serverName, resource)
 }
 
 // GenerateAccessTokenForResource creates a signed HS256 JWT v5 access token bound
-// to an optional RFC 8707 resource audience.
+// to an RFC 8707 resource audience.
 func (a *AuthServer) GenerateAccessTokenForResource(userID string, scopes []string, duration time.Duration, issuer, resource string) (string, error) {
+	if issuer == "" {
+		return "", errors.New("issuer must be non-empty")
+	}
 	now := time.Now()
 	registered := jwt.RegisteredClaims{
 		Issuer:    issuer,

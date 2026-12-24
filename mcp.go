@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/url"
 	"runtime"
+	"runtime/metrics"
 	"strings"
 	"time"
 
@@ -186,15 +187,26 @@ func NewMCPServerWithHooks(logger *slog.Logger, hooks *telemetry.ServerHooks) *m
 		MIMEType:    "application/json",
 		Icons:       serverIcon,
 	}, func(_ context.Context, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		var mem runtime.MemStats
-		runtime.ReadMemStats(&mem)
+		samples := []metrics.Sample{
+			{Name: "/memory/classes/heap/objects:bytes"},
+			{Name: "/gc/heap/allocs:bytes"},
+		}
+		metrics.Read(samples)
+
+		var allocBytes, totalAlloc uint64
+		if samples[0].Value.Kind() == metrics.KindUint64 {
+			allocBytes = samples[0].Value.Uint64()
+		}
+		if samples[1].Value.Kind() == metrics.KindUint64 {
+			totalAlloc = samples[1].Value.Uint64()
+		}
 
 		stats := map[string]any{
 			"uptime_seconds": time.Since(serverStartTime).Seconds(),
 			"go_version":     runtime.Version(),
 			"goroutines":     runtime.NumGoroutine(),
-			"alloc_bytes":    mem.Alloc,
-			"total_alloc":    mem.TotalAlloc,
+			"alloc_bytes":    allocBytes,
+			"total_alloc":    totalAlloc,
 			"timestamp":      time.Now().UTC().Format(time.RFC3339),
 		}
 

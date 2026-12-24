@@ -135,6 +135,10 @@ func main() {
 		logger.Error("invalid configuration", "error", err)
 		os.Exit(1)
 	}
+	if err := validateProductionSigningKey(); err != nil {
+		logger.Error("invalid production signing key configuration", "error", err)
+		os.Exit(1)
+	}
 
 	if envPort := os.Getenv("PORT"); envPort != "" {
 		port = envPort
