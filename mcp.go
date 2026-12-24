@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	serverVersion          = "2.1.0"
+	serverVersion          = "2.2.0"
 	serverWebsiteURL       = "https://github.com/ghchinoy/mcp-server-go-template"
 	lexiconResourcePrefix  = "lexicon://word/"
 	lexiconURITemplate     = "lexicon://word/{word}"

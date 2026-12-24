@@ -3,7 +3,7 @@ name: mcp-go-scaffolder
 description: Autonomously scaffolds, customizes, tests, and deploys production-grade Model Context Protocol (MCP) servers in Go using the official go-sdk, github.com/ghchinoy/mcpkit, dual-transport multiplexing (Stateless Streamable HTTP + SSE), and zero-trust OAuth 2.1 authentication.
 license: Apache-2.0
 metadata:
-  version: "2.1.0"
+  version: "2.2.0"
   trigger: When creating, scaffolding, customizing, or auditing a Go MCP server.
 ---
 

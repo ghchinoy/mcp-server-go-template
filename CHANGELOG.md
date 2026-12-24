@@ -4,6 +4,22 @@ All notable changes to `mcp-server-go-template` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-23
+
+### Changed
+- Adopted [`github.com/ghchinoy/mcpkit`](https://github.com/ghchinoy/mcpkit) (`v0.1.1`) for dual-transport multiplexing (`mcpkit/transport`), SSRF and rate limiting (`mcpkit/netsec`), Cloud Logging telemetry (`mcpkit/telemetry`), and stateless OAuth helpers (`mcpkit/authutil`), removing ~928 net lines of duplicated plumbing from the template.
+- Replaced `runtime.ReadMemStats` in `template://stats` with lock-free `runtime/metrics` (`metrics.Read`) to eliminate stop-the-world pauses on resource reads.
+- Cached per-host `sdkauth.RequireBearerToken` handlers in `AuthServer.RequireBearer` to eliminate per-request middleware rebuild allocations when `PUBLIC_BASE_URL` is unset.
+- Updated `README.md`, `AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/observability.md`, and `skills/mcp-go-scaffolder/` (plus all three reference playbooks) to reference `github.com/ghchinoy/mcpkit`.
+
+### Security
+- Replaced the hardcoded default `JWT_SIGNING_KEY` fallback with a cryptographically random ephemeral per-process key in local development and fail-closed startup validation (`K_SERVICE != ""` requires a 32+ byte `JWT_SIGNING_KEY`).
+- Added a production guardrail on `/authorize` that returns `501 Not Implemented` when `K_SERVICE != ""` unless an identity provider is integrated (or `ALLOW_DEMO_AUTHORIZE=true`).
+- Hardened `AuthServer.VerifyToken` to enforce `type == "access"`, trusted issuer matching, and mandatory non-empty RFC 8707 `aud` claims.
+- Hardened `AuthServer.HandleTokenExchange` to require `grant_type=authorization_code`, bound `client_id` and `redirect_uri`, RFC 7636 PKCE verifier length (`43-128`), and server-owned `resource` audiences.
+- Inherited `mcpkit v0.1.1` hardening: IANA special-purpose IPv4/IPv6 SSRF prefix blocking (CGNAT, NAT64, `0.0.0.0/8`), IPv6 `/64` O(1) LRU rate limiter with flood overflow guard, CIMD redirect and URL component blocking, strict `http://`-only RFC 8252 loopback redirect matching, and `RequestBaseURLWithProxyHops`.
+- Added `permissions: { contents: read }` to `.github/workflows/ci.yml`, pinned all GitHub Actions in both workflows to commit SHAs, and pinned `govulncheck@v1.11.0`.
+
 ## [2.1.0] - 2026-12-23
 
 ### Fixed
