@@ -49,7 +49,7 @@ func (s *FirestoreAuthStore) ConsumeAuthCode(ctx context.Context, code string) (
 ### Persisting RFC 7591 DCR Clients and Bounding Abuse
 For public Dynamic Client Registration (`/api/oauth/register`):
 - Store client records in a `registered_clients` collection with a 90-day `expires_at` TTL field.
-- Add a per-IP sliding-window rate limiter on `/api/oauth/register` (for example, 10 registrations per hour per IP) to prevent unauthenticated storage exhaustion.
+- Keep `netsec.DefaultRateLimiters().DCR` (10 registrations per hour per IP, burst 5, bounded to 4,096 entries) and `netsec.MaxBodyBytes(netsec.DefaultMaxOAuthRequestBodyBytes)` from `github.com/ghchinoy/mcpkit/netsec` wired in front of `/api/oauth/register` with `TRUSTED_PROXY_HOPS` set for your edge proxy (`1` on Cloud Run behind Google Front End).
 
 ### Bounded Token Revocation (`token_version`)
 To revoke stateless JWTs before expiry without adding a database read to every tool call:
