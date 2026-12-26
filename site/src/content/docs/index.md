@@ -52,5 +52,6 @@ hero:
 ## 📚 Deep Dives & Companion Resources
 
 * [github.com/ghchinoy/mcpkit](https://github.com/ghchinoy/mcpkit): Shared zero-framework Go library (`transport`, `netsec`, `telemetry`, `authutil`, `skills`) imported by this template.
+* [Converting from MCP Prompts to MCP Skills with mcpkit](https://ghc.wtf/writing/converting-mcp-prompts-to-mcp-skills-with-mcpkit/): End-to-end SEP-2640 migration guide and before/after payload benchmarks from `eldamo-server`.
 * [Modernizing the Go MCP Server Template](https://ghc.wtf/writing/modernizing-the-go-mcp-server-template-for-2026-07-28/): Engineering deep dive covering `MCP 2026-07-28`, `mcpkit` extraction, and a live Cloud Run case study.
 * [How to Build a Production-Ready, Secure MCP Server in Go](https://ghc.wtf/writing/how-to-create-a-production-ready-secure-mcp-server-in-go/): Architectural foundations for serverless OAuth 2.1 Go MCP servers.

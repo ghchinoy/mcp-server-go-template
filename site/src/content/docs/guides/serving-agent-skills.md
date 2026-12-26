@@ -76,3 +76,9 @@ If `.dockerignore` or `.gcloudignore` excludes `*.md`, add an explicit negation 
 *.md
 !runtime_skills/**
 ```
+
+---
+
+## Further Reading
+
+* [Converting from MCP Prompts to MCP Skills with mcpkit](https://ghc.wtf/writing/converting-mcp-prompts-to-mcp-skills-with-mcpkit/): End-to-end migration walkthrough, gotchas, and measured `skills/list` payload savings on `eldamo-server`.

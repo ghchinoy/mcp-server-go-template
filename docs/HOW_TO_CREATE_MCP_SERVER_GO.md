@@ -12,3 +12,4 @@ The live, continuously maintained documentation for `mcp-server-go-template` (bu
 
 * [How to Build a Production-Ready, Secure MCP Server in Go](https://ghc.wtf/writing/how-to-create-a-production-ready-secure-mcp-server-in-go/)
 * [Modernizing the Go MCP Server Template: What Held Up, What Became Standard, and What We Gained](https://ghc.wtf/writing/modernizing-the-go-mcp-server-template-for-2026-07-28/)
+* [Converting from MCP Prompts to MCP Skills with mcpkit](https://ghc.wtf/writing/converting-mcp-prompts-to-mcp-skills-with-mcpkit/)
