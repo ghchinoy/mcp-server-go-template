@@ -1,6 +1,7 @@
 package main
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ghchinoy/mcpkit/authutil"
@@ -52,16 +54,22 @@ type RegisteredClient = authutil.ClientMetadata
 // In this template, ephemeral authorization codes and registered clients live in memory.
 // For production multi-instance Cloud Run deployments, swap the stores for Firestore/PostgreSQL/Redis.
 type AuthServer struct {
-	mu               sync.RWMutex
 	signingKey       []byte
 	serverName       string
 	publicBaseURL    string
-	trustedProxyHops int
+	trustedProxyHops atomic.Int64
 	logger           *slog.Logger
 	httpClient       *http.Client
-	authCodes        map[string]AuthCode
-	clients          map[string]RegisteredClient
-	allowedUsers     map[string]bool
+
+	clientsMu   sync.RWMutex
+	clients     map[string]*list.Element // value: RegisteredClient
+	clientOrder *list.List               // oldest at Front(), newest at Back()
+
+	authCodesMu   sync.Mutex
+	authCodes     map[string]*list.Element // value: AuthCode
+	authCodeOrder *list.List               // earliest ExpiresAt at Front(), latest at Back()
+
+	allowedUsers map[string]bool
 }
 
 // AuthCode stores ephemeral OAuth 2.1 authorization code state for PKCE verification.
@@ -122,8 +130,10 @@ func NewAuthServer(serverName string, logger *slog.Logger) *AuthServer {
 		publicBaseURL: publicBaseURL,
 		logger:        logger,
 		httpClient:    netsec.SafeHTTPClient(),
-		authCodes:     make(map[string]AuthCode),
-		clients:       make(map[string]RegisteredClient),
+		clients:       make(map[string]*list.Element),
+		clientOrder:   list.New(),
+		authCodes:     make(map[string]*list.Element),
+		authCodeOrder: list.New(),
 		allowedUsers:  map[string]bool{"developer@example.com": true},
 	}
 }
@@ -134,16 +144,11 @@ func (a *AuthServer) SetTrustedProxyHops(hops int) {
 	if hops < 0 {
 		hops = 0
 	}
-	a.mu.Lock()
-	a.trustedProxyHops = hops
-	a.mu.Unlock()
+	a.trustedProxyHops.Store(int64(hops))
 }
 
 func (a *AuthServer) proxyHops() int {
-	a.mu.RLock()
-	hops := a.trustedProxyHops
-	a.mu.RUnlock()
-	return hops
+	return int(a.trustedProxyHops.Load())
 }
 
 func (a *AuthServer) reqLogger(r *http.Request) *slog.Logger {
@@ -154,6 +159,9 @@ func (a *AuthServer) reqLogger(r *http.Request) *slog.Logger {
 }
 
 func (a *AuthServer) baseURL(r *http.Request) string {
+	if a.publicBaseURL != "" {
+		return a.publicBaseURL
+	}
 	return authutil.RequestBaseURLWithProxyHops(r, a.publicBaseURL, a.proxyHops())
 }
 
@@ -383,10 +391,7 @@ func (a *AuthServer) HandleClientRegistration(w http.ResponseWriter, r *http.Req
 		IssuedAt:     time.Now().Unix(),
 	}
 
-	a.mu.Lock()
-	a.evictClientsIfFullLocked()
-	a.clients[clientID] = client
-	a.mu.Unlock()
+	a.storeClient(client)
 
 	a.reqLogger(r).Info("registered public OAuth client",
 		"event", "dcr_registered",
@@ -399,46 +404,80 @@ func (a *AuthServer) HandleClientRegistration(w http.ResponseWriter, r *http.Req
 	_ = json.NewEncoder(w).Encode(client)
 }
 
-func (a *AuthServer) evictClientsIfFullLocked() {
-	if len(a.clients) < maxRegisteredClients {
+func (a *AuthServer) storeClient(client RegisteredClient) {
+	a.clientsMu.Lock()
+	defer a.clientsMu.Unlock()
+	if existing, ok := a.clients[client.ClientID]; ok {
+		existing.Value = client
+		a.clientOrder.MoveToBack(existing)
 		return
 	}
-	var oldestID string
-	var oldestIssued int64
-	for id, c := range a.clients {
-		if oldestID == "" || c.IssuedAt < oldestIssued {
-			oldestID = id
-			oldestIssued = c.IssuedAt
+	a.evictClientsIfFullLocked()
+	a.clients[client.ClientID] = a.clientOrder.PushBack(client)
+}
+
+func (a *AuthServer) evictClientsIfFullLocked() {
+	for len(a.clients) >= maxRegisteredClients {
+		front := a.clientOrder.Front()
+		if front == nil {
+			return
 		}
+		oldest := front.Value.(RegisteredClient)
+		a.clientOrder.Remove(front)
+		delete(a.clients, oldest.ClientID)
 	}
-	if oldestID != "" {
-		delete(a.clients, oldestID)
+}
+
+func (a *AuthServer) storeAuthCode(authCode AuthCode, now time.Time) {
+	a.authCodesMu.Lock()
+	defer a.authCodesMu.Unlock()
+	if existing, ok := a.authCodes[authCode.Code]; ok {
+		a.authCodeOrder.Remove(existing)
+		delete(a.authCodes, authCode.Code)
 	}
+	a.evictAuthCodesIfFullLocked(now)
+	if front := a.authCodeOrder.Front(); front != nil && authCode.ExpiresAt.Before(front.Value.(AuthCode).ExpiresAt) {
+		a.authCodes[authCode.Code] = a.authCodeOrder.PushFront(authCode)
+		return
+	}
+	a.authCodes[authCode.Code] = a.authCodeOrder.PushBack(authCode)
 }
 
 func (a *AuthServer) evictAuthCodesIfFullLocked(now time.Time) {
 	if len(a.authCodes) < maxPendingAuthCodes {
 		return
 	}
-	for k, c := range a.authCodes {
-		if now.After(c.ExpiresAt) {
-			delete(a.authCodes, k)
+	for front := a.authCodeOrder.Front(); front != nil; {
+		next := front.Next()
+		entry := front.Value.(AuthCode)
+		if !now.After(entry.ExpiresAt) {
+			break
 		}
+		a.authCodeOrder.Remove(front)
+		delete(a.authCodes, entry.Code)
+		front = next
 	}
-	if len(a.authCodes) < maxPendingAuthCodes {
-		return
-	}
-	var oldestCode string
-	var oldestExp time.Time
-	for k, c := range a.authCodes {
-		if oldestCode == "" || c.ExpiresAt.Before(oldestExp) {
-			oldestCode = k
-			oldestExp = c.ExpiresAt
+	for len(a.authCodes) >= maxPendingAuthCodes {
+		front := a.authCodeOrder.Front()
+		if front == nil {
+			return
 		}
+		oldest := front.Value.(AuthCode)
+		a.authCodeOrder.Remove(front)
+		delete(a.authCodes, oldest.Code)
 	}
-	if oldestCode != "" {
-		delete(a.authCodes, oldestCode)
+}
+
+func (a *AuthServer) consumeAuthCode(code string) (AuthCode, bool) {
+	a.authCodesMu.Lock()
+	defer a.authCodesMu.Unlock()
+	elem, exists := a.authCodes[code]
+	if !exists {
+		return AuthCode{}, false
 	}
+	a.authCodeOrder.Remove(elem)
+	delete(a.authCodes, code) // One-time use
+	return elem.Value.(AuthCode), true
 }
 
 // ── Authorization & Consent (RFC 7636 PKCE + CIMD) ──────────────────────────
@@ -488,6 +527,7 @@ func (a *AuthServer) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	now := time.Now()
 	code := "code-" + uuid.New().String()
 	authCode := AuthCode{
 		Code:                code,
@@ -498,13 +538,10 @@ func (a *AuthServer) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		Resource:            resource,
 		Scope:               scope,
 		UserID:              "developer@example.com",
-		ExpiresAt:           time.Now().Add(defaultAuthCodeTTL),
+		ExpiresAt:           now.Add(defaultAuthCodeTTL),
 	}
 
-	a.mu.Lock()
-	a.evictAuthCodesIfFullLocked(time.Now())
-	a.authCodes[code] = authCode
-	a.mu.Unlock()
+	a.storeAuthCode(authCode, now)
 
 	parsedRedirect, err := url.Parse(redirectURI)
 	if err != nil {
@@ -531,9 +568,13 @@ func (a *AuthServer) isAllowedResource(r *http.Request, resource string) bool {
 }
 
 func (a *AuthServer) resolveClient(ctx context.Context, clientID string) (RegisteredClient, error) {
-	a.mu.RLock()
-	client, ok := a.clients[clientID]
-	a.mu.RUnlock()
+	a.clientsMu.RLock()
+	elem, ok := a.clients[clientID]
+	var client RegisteredClient
+	if ok {
+		client = elem.Value.(RegisteredClient)
+	}
+	a.clientsMu.RUnlock()
 	if ok {
 		return client, nil
 	}
@@ -579,12 +620,7 @@ func (a *AuthServer) HandleTokenExchange(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	a.mu.Lock()
-	authCode, exists := a.authCodes[code]
-	if exists {
-		delete(a.authCodes, code) // One-time use
-	}
-	a.mu.Unlock()
+	authCode, exists := a.consumeAuthCode(code)
 
 	if !exists || time.Now().After(authCode.ExpiresAt) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "Authorization code invalid or expired")

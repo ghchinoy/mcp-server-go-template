@@ -2,10 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -75,30 +77,207 @@ func TestHTTPMux_DCRRateLimitEmitsTraceCorrelatedWarning(t *testing.T) {
 func TestAuthServer_BoundedClientAndCodeMaps(t *testing.T) {
 	authServer := NewAuthServer("test-server", testLogger())
 
-	authServer.mu.Lock()
-	for i := range maxRegisteredClients {
-		id := "c-" + string(rune('a'+(i%26))) + "-" + time.Duration(i).String()
-		authServer.clients[id] = RegisteredClient{ClientID: id, IssuedAt: int64(i)}
+	// Populate maxRegisteredClients + 1 clients and verify the oldest is evicted in O(1).
+	for i := range maxRegisteredClients + 1 {
+		clientID := fmt.Sprintf("client-%d", i)
+		authServer.storeClient(RegisteredClient{ClientID: clientID, IssuedAt: int64(i)})
 	}
-	authServer.evictClientsIfFullLocked()
+	authServer.clientsMu.RLock()
 	gotClients := len(authServer.clients)
-	authServer.mu.Unlock()
+	_, oldestClientPresent := authServer.clients["client-0"]
+	_, newestClientPresent := authServer.clients[fmt.Sprintf("client-%d", maxRegisteredClients)]
+	authServer.clientsMu.RUnlock()
 
-	if gotClients >= maxRegisteredClients {
-		t.Errorf("evictClientsIfFullLocked left %d clients, want < %d", gotClients, maxRegisteredClients)
+	if gotClients != maxRegisteredClients {
+		t.Errorf("storeClient(cap=%d) map len = %d, want %d", maxRegisteredClients, gotClients, maxRegisteredClients)
+	}
+	if oldestClientPresent {
+		t.Errorf("storeClient(cap=%d) retained oldest client %q, want evicted", maxRegisteredClients, "client-0")
+	}
+	if !newestClientPresent {
+		t.Errorf("storeClient(cap=%d) dropped newest client, want retained", maxRegisteredClients)
 	}
 
-	authServer.mu.Lock()
-	expired := time.Now().Add(-time.Minute)
+	// Populate maxPendingAuthCodes expired codes; adding one fresh code must flush all expired codes.
+	now := time.Now()
+	expired := now.Add(-time.Minute)
 	for i := range maxPendingAuthCodes {
-		code := "code-" + time.Duration(i).String()
-		authServer.authCodes[code] = AuthCode{Code: code, ExpiresAt: expired}
+		code := fmt.Sprintf("expired-%d", i)
+		authServer.storeAuthCode(AuthCode{Code: code, ExpiresAt: expired}, now)
 	}
-	authServer.evictAuthCodesIfFullLocked(time.Now())
-	gotCodes := len(authServer.authCodes)
-	authServer.mu.Unlock()
+	authServer.storeAuthCode(AuthCode{Code: "fresh-0", ExpiresAt: now.Add(defaultAuthCodeTTL)}, now)
 
-	if gotCodes != 0 {
-		t.Errorf("evictAuthCodesIfFullLocked left %d expired codes, want 0", gotCodes)
+	authServer.authCodesMu.Lock()
+	gotCodesAfterExpiredFlush := len(authServer.authCodes)
+	authServer.authCodesMu.Unlock()
+	if gotCodesAfterExpiredFlush != 1 {
+		t.Errorf("storeAuthCode(expired=%d) map len = %d, want 1", maxPendingAuthCodes, gotCodesAfterExpiredFlush)
 	}
+
+	// Fill remaining slots with unexpired codes and add one more; oldest unexpired must be evicted.
+	for i := 1; i <= maxPendingAuthCodes; i++ {
+		code := fmt.Sprintf("fresh-%d", i)
+		authServer.storeAuthCode(AuthCode{Code: code, ExpiresAt: now.Add(defaultAuthCodeTTL + time.Duration(i)*time.Millisecond)}, now)
+	}
+	authServer.authCodesMu.Lock()
+	gotCodesAtCap := len(authServer.authCodes)
+	_, oldestFreshPresent := authServer.authCodes["fresh-0"]
+	_, newestFreshPresent := authServer.authCodes[fmt.Sprintf("fresh-%d", maxPendingAuthCodes)]
+	authServer.authCodesMu.Unlock()
+
+	if gotCodesAtCap != maxPendingAuthCodes {
+		t.Errorf("storeAuthCode(cap=%d) map len = %d, want %d", maxPendingAuthCodes, gotCodesAtCap, maxPendingAuthCodes)
+	}
+	if oldestFreshPresent {
+		t.Errorf("storeAuthCode(cap=%d) retained oldest unexpired code %q, want evicted", maxPendingAuthCodes, "fresh-0")
+	}
+	if !newestFreshPresent {
+		t.Errorf("storeAuthCode(cap=%d) dropped newest unexpired code, want retained", maxPendingAuthCodes)
+	}
+}
+
+func TestAuthServer_ConcurrentVerifyAndOAuthStores(t *testing.T) {
+	authServer := NewAuthServer("test-server", testLogger())
+	authServer.SetTrustedProxyHops(-3)
+	if got := authServer.proxyHops(); got != 0 {
+		t.Fatalf("SetTrustedProxyHops(-3) stored %d, want 0", got)
+	}
+	authServer.SetTrustedProxyHops(1)
+
+	token, err := authServer.GenerateAccessToken("dev@example.com", []string{"tools:read"}, time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateAccessToken(%q) error = %v", "dev@example.com", err)
+	}
+
+	// Pre-fill stores to capacity so concurrent writes trigger O(1) eviction.
+	now := time.Now()
+	for i := range maxRegisteredClients {
+		authServer.storeClient(RegisteredClient{ClientID: fmt.Sprintf("seed-c-%d", i), IssuedAt: int64(i)})
+	}
+	for i := range maxPendingAuthCodes {
+		authServer.storeAuthCode(AuthCode{Code: fmt.Sprintf("seed-a-%d", i), ExpiresAt: now.Add(defaultAuthCodeTTL)}, now)
+	}
+
+	ctx := t.Context()
+	var wg sync.WaitGroup
+	wg.Add(4)
+
+	go func() {
+		defer wg.Done()
+		for i := range 200 {
+			req := httptest.NewRequest(http.MethodPost, "http://localhost:8080/mcp", nil)
+			req.Header.Set("X-Forwarded-For", "198.51.100.10")
+			if _, verifyErr := authServer.VerifyToken(ctx, token, req); verifyErr != nil {
+				t.Errorf("VerifyToken(iter=%d) error = %v", i, verifyErr)
+				return
+			}
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for i := range 200 {
+			authServer.SetTrustedProxyHops(i % 3)
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for i := range 200 {
+			authServer.storeClient(RegisteredClient{
+				ClientID: fmt.Sprintf("conc-c-%d", i),
+				IssuedAt: int64(maxRegisteredClients + i),
+			})
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for i := range 200 {
+			code := fmt.Sprintf("conc-a-%d", i)
+			authServer.storeAuthCode(AuthCode{Code: code, ExpiresAt: time.Now().Add(defaultAuthCodeTTL)}, time.Now())
+			if i%2 == 0 {
+				authServer.consumeAuthCode(code)
+			}
+		}
+	}()
+
+	wg.Wait()
+}
+
+func BenchmarkAuthServer_EvictAtCapacity(b *testing.B) {
+	authServer := NewAuthServer("bench-server", testLogger())
+	now := time.Now()
+	for i := range maxRegisteredClients {
+		authServer.storeClient(RegisteredClient{ClientID: fmt.Sprintf("c-%d", i), IssuedAt: int64(i)})
+	}
+	for i := range maxPendingAuthCodes {
+		authServer.storeAuthCode(AuthCode{Code: fmt.Sprintf("a-%d", i), ExpiresAt: now.Add(defaultAuthCodeTTL)}, now)
+	}
+
+	b.Run("storeClient", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := range b.N {
+			authServer.storeClient(RegisteredClient{
+				ClientID: fmt.Sprintf("bench-c-%d", i),
+				IssuedAt: int64(maxRegisteredClients + i),
+			})
+		}
+	})
+
+	b.Run("storeAuthCode", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := range b.N {
+			authServer.storeAuthCode(AuthCode{
+				Code:      fmt.Sprintf("bench-a-%d", i),
+				ExpiresAt: now.Add(defaultAuthCodeTTL + time.Duration(i)*time.Nanosecond),
+			}, now)
+		}
+	})
+}
+
+func BenchmarkAuthServer_VerifyTokenDuringOAuthEviction(b *testing.B) {
+	authServer := NewAuthServer("bench-server", testLogger())
+	authServer.SetTrustedProxyHops(1)
+	token, err := authServer.GenerateAccessToken("dev@example.com", []string{"tools:read"}, time.Hour)
+	if err != nil {
+		b.Fatalf("GenerateAccessToken() error = %v", err)
+	}
+	now := time.Now()
+	for i := range maxPendingAuthCodes {
+		authServer.storeAuthCode(AuthCode{Code: fmt.Sprintf("seed-%d", i), ExpiresAt: now.Add(defaultAuthCodeTTL)}, now)
+	}
+
+	stop := make(chan struct{})
+	var writerWG sync.WaitGroup
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				authServer.storeAuthCode(AuthCode{
+					Code:      fmt.Sprintf("writer-%d", i),
+					ExpiresAt: now.Add(defaultAuthCodeTTL + time.Duration(i)*time.Nanosecond),
+				}, now)
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		writerWG.Wait()
+	}()
+
+	ctx := b.Context()
+	req := httptest.NewRequest(http.MethodPost, "http://localhost:8080/mcp", nil)
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, verifyErr := authServer.VerifyToken(ctx, token, req); verifyErr != nil {
+				b.Errorf("VerifyToken() error = %v", verifyErr)
+			}
+		}
+	})
 }
