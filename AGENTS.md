@@ -49,5 +49,26 @@ with open('README.md') as f:
 2. **Zero-Trust SSRF Defense:** Outbound client metadata resolution requests must pass through `netsec.SafeHTTPClient()` (from `github.com/ghchinoy/mcpkit/netsec`) to block private and loopback IP connections.
 3. **Dual-Emit Outputs:** Tool handlers should return human-readable Markdown text (`Content`) and typed structs (`StructuredContent`).
 4. **Verification Gates:**
-   * Run Go test suite: `go test -v ./...`
+   * Run Go vet, race tests, and vulnerability scan: `go vet ./... && go test -race -v ./... && govulncheck ./...`
    * Run Astro Starlight build: `cd site && npm run build`
+
+---
+
+## 🔄 Stitch Loop Triage & Remediation Policy
+
+Both `mcp-server-go-template` (`Go MCP Server Template` workspace) and `github.com/ghchinoy/mcpkit` (`MCP Kit` workspace) are monitored by Stitch Loop.
+
+1. **Verify Against Live Code First:** Inspect every active Stitch Loop insight directly against current `main` before acting. Dismiss insights that are already fixed in recent releases, superseded by `mcpkit`, or intentional starter-template trade-offs (such as local-dev defaults guarded by `K_SERVICE != ""`).
+2. **Prefer Local Fixes for Shared Invariants:** Remediate verified security and hot-path findings locally when they affect architectural invariants (dependency ceiling, `mcpkit` package boundaries, production fail-closed guardrails, Go readability standards). Delegate isolated, non-conflicting hygiene work (such as standalone workflow YAML) to Stitch Loop PRs only at the maintainer's discretion.
+3. **Fix Upstream in `mcpkit` First:** When a finding originates in shared transport, SSRF, rate-limiting, telemetry, or skills plumbing, fix and release it in `github.com/ghchinoy/mcpkit`, bump `go.mod` in `mcp-server-go-template`, and dismiss the corresponding insights across both workspaces.
+
+---
+
+## 🤝 Upstream Community Stewardship (`modelcontextprotocol/go-sdk`)
+
+This repository and `mcpkit` build directly on [`modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk) and the MCP specification. Participate as a respectful, high-signal upstream community member:
+
+1. **Track Upstream Releases & SEPs:** Review `go-sdk` releases, `main` commits, and active SEPs to retire local wrappers whenever first-party SDK primitives mature (such as `extensions/skills` or `ServerRequest.ProtocolVersion()`).
+2. **Verify on Release and `main` Before Reporting:** Confirm every bug or gap against both the latest tagged release and `main`, search existing issues to prevent duplicates, and read upstream `CONTRIBUTING.md` and issue/PR templates first.
+3. **Issue First, Human in the Loop:** Never file upstream issues or open upstream PRs autonomously. Draft concise, production-grounded issue reports (including exact `file:line` references, a minimal reproducer, and a one-line AI assistance disclosure) for human review and submission via upstream issue forms.
+4. **Wait for Assignment Before Opening PRs:** Do not open unsolicited fork PRs against `modelcontextprotocol/go-sdk` (their bot auto-closes PRs lacking an assigned or `help wanted` issue). Fork and submit a single-commit Go-style PR (`pkg: lowercase verb phrase`, linking `Fixes #N`) only after a maintainer triages and assigns the issue or marks it `help wanted`.
