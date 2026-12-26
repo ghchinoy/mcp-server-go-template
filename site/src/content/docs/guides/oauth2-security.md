@@ -1,51 +1,40 @@
 ---
 title: Zero-Trust OAuth 2.1 & SSRF Defense
-description: Official go-sdk/auth middleware, RFC 9728/8707/9207 compliance, PKCE S256 verification, and SSRF-safe CIMD resolution.
+description: Official go-sdk/auth middleware, RFC 9728/8707/9207 compliance, PKCE S256 verification, production fail-closed guardrails, and mcpkit/netsec SSRF defense.
+sidebar:
+  order: 3
 ---
 
-## 1. Dynamic Client Onboarding & SDK Auth
+## 1. Standards-Compliant OAuth 2.1
 
-In decentralized AI ecosystems, static API keys create rotation and scoping bottlenecks. This template builds on `github.com/modelcontextprotocol/go-sdk/auth` and `github.com/modelcontextprotocol/go-sdk/oauthex` to implement:
+This template pairs `github.com/modelcontextprotocol/go-sdk/auth` and `github.com/modelcontextprotocol/go-sdk/oauthex` with stateless helpers from [`github.com/ghchinoy/mcpkit/authutil`](https://github.com/ghchinoy/mcpkit) and [`github.com/ghchinoy/mcpkit/netsec`](https://github.com/ghchinoy/mcpkit):
 
-* **RFC 9728:** Protected Resource Metadata served via `auth.ProtectedResourceMetadataHandler` at `/.well-known/oauth-protected-resource` (plus `/mcp` and `/sse` path-scoped aliases), referenced by `WWW-Authenticate` challenges.
-* **RFC 8414 & RFC 9207:** OAuth 2.0 Authorization Server Metadata and authorization-response `iss` issuer validation.
-* **RFC 7591 & CIMD:** Dynamic Client Registration (DCR) plus live HTTPS Client ID Metadata Document resolution with strict `redirect_uri` enforcement.
-* **RFC 7636 & RFC 8707:** Mandatory PKCE `S256` verification and Resource Indicator (`aud`) validation via `oauthex.MatchesResource`.
-* **OAuth 2.1 Bearer Transport:** Tokens are accepted exclusively in the `Authorization: Bearer` header (query-string `?token=` parameters are rejected) and wrapped with Go's `http.NewCrossOriginProtection()`.
+* **RFC 9728 Protected Resource Metadata:** Served via `auth.ProtectedResourceMetadataHandler` at `/.well-known/oauth-protected-resource` (plus `/mcp` and `/sse` path-scoped aliases) and advertised in `WWW-Authenticate` challenges.
+* **RFC 8414 & RFC 9207:** Serves Authorization Server Metadata at `/.well-known/oauth-authorization-server` and binds authorization redirects with `iss`.
+* **RFC 7591 DCR & Live CIMD:** Processes bounded in-memory Dynamic Client Registration (`maxRegisteredClients = 4096`) alongside live HTTPS Client ID Metadata Document resolution via `authutil.FetchCIMD`.
+* **RFC 7636 PKCE `S256` & RFC 8707 Resource Indicators:** `HandleTokenExchange` requires `grant_type=authorization_code`, bound `client_id` and `redirect_uri`, PKCE verifier length (`43` to `128` characters), and server-owned `resource` audiences verified via `authutil.MatchesAnyResource`.
+* **OAuth 2.1 Bearer Transport & CSRF Defense:** Tokens are accepted exclusively in the `Authorization: Bearer` header (query-string tokens are rejected), wrapped by Go's `http.NewCrossOriginProtection()`.
 
-## 2. SSRF-Safe CIMD Resolution
+## 2. SSRF-Safe CIMD Resolution (`mcpkit/netsec` & `mcpkit/authutil`)
 
-When resolving remote Client ID Metadata Documents (CIMD) during `/authorize`, an attacker could supply an internal URL (for example, `https://169.254.169.254/latest/meta-data` or an internal RFC 1918 address) to probe private networks.
+Resolving caller-supplied HTTPS `client_id` URLs during `/authorize` requires outbound network filtering before touching any socket. `authutil.FetchCIMD` uses a pooled `netsec.SafeHTTPClient()` instance (`ForceAttemptHTTP2: true`, `IdleConnTimeout: 90s`, `64 KiB` body cap) that:
 
-The template blocks private, loopback, link-local, multicast, and unspecified IP addresses in `SafeHTTPClient()` and caps both response sizes (`64 KiB`) and HTTPS-only redirects:
+* Blocks loopback, RFC 1918 private, link-local, multicast, unspecified, `0.0.0.0/8`, RFC 6598 CGNAT (`100.64.0.0/10`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), IPv4-mapped IPv6, and IANA special-purpose ranges via `net/netip.Addr.Unmap()`.
+* Rejects HTTP redirects on CIMD resolution as well as URLs containing userinfo, fragments, or dot-segments.
+* Validates every declared `redirect_uri` with `authutil.IsValidRedirectURIFormat` and matches callbacks strictly with `authutil.ValidateRedirectURI` (`http://`-only RFC 8252 loopback port agnosticism with exact path and query matching).
 
-```go
-func SafeHTTPClient() *http.Client {
-    return &http.Client{
-        Timeout: 5 * time.Second,
-        Transport: &http.Transport{
-            DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-                host, port, err := net.SplitHostPort(addr)
-                if err != nil {
-                    return nil, err
-                }
-                ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
-                if err != nil {
-                    return nil, err
-                }
-                for _, ip := range ips {
-                    if isBlockedIP(ip) {
-                        return nil, fmt.Errorf("connection to private/loopback IP blocked by SSRF defense: %s", ip)
-                    }
-                }
-                dialer := net.Dialer{Timeout: 3 * time.Second}
-                return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
-            },
-        },
-    }
-}
-```
+## 3. Stateless JWT v5 Verification & Production Guardrails
 
-## 3. Stateless JWT v5 Ingress Gating
+`AuthServer.RequireBearer` caches `sdkauth.RequireBearerToken` handlers per canonical base URL (`authutil.RequestBaseURLWithProxyHops`) and validates tokens inside `AuthServer.VerifyToken`:
 
-`auth.RequireBearerToken` invokes `AuthServer.VerifyToken`, which pins HMAC-SHA256 via `jwt.WithValidMethods`, enforces token expiration with 30-second clock skew tolerance, verifies RFC 8707 resource audiences, and populates `auth.TokenInfo` in the request context in sub-millisecond memory time.
+* Pins HMAC-SHA256 via `jwt.WithValidMethods` with 30-second clock-skew tolerance.
+* Enforces `type == "access"`, trusted issuer matching, non-empty `exp`, and mandatory non-empty RFC 8707 `aud` claims.
+* Populates `*sdkauth.TokenInfo` in the request context in sub-millisecond memory time.
+
+### Fail-Closed Production Checks (`K_SERVICE != ""`)
+
+When deployed on Google Cloud Run (`K_SERVICE` set automatically):
+
+1. Startup fails closed if `JWT_SIGNING_KEY` is unset or shorter than 32 bytes (`validateProductionSigningKey`).
+2. The template's demo `/authorize` auto-approval returns `501 Not Implemented` until you integrate an interactive identity provider and consent UI (or explicitly set `ALLOW_DEMO_AUTHORIZE=true` in a staging sandbox).
+3. For multi-instance deployments, swap the in-memory `authCodes` and `clients` maps for Firestore, PostgreSQL, or Redis with native TTL policies (see `skills/mcp-go-scaffolder/references/persistence-adapter-guide.md`).

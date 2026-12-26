@@ -1,88 +1,35 @@
 ---
 title: Granular Per-Tool Scopes & Access Control
-description: Implementing the Principle of Least Privilege in Go MCP servers using go-sdk/auth TokenInfo and generic RequireScope decorators.
+description: Enforcing the Principle of Least Privilege in Go MCP servers using go-sdk/auth TokenInfo and mcpkit/authutil.RequireScope.
+sidebar:
+  order: 4
 ---
 
-## 1. The Coarse Gating Anti-Pattern
+## 1. Why Endpoint-Only Gating Is Not Enough
 
-Basic MCP tutorials implement only **coarse-grained endpoint gating**:
-
-```go
-// The entire /mcp endpoint requires "tools:read"
-mux.Handle("/mcp", gate("tools:read", mcpHandler))
-```
-
-This works only when every tool shares identical risk and cost profiles. In production, a single MCP server aggregates tools with distinct privilege boundaries:
+A single multiplexed `/mcp` endpoint serves tools with widely different risk and cost profiles:
 
 | Tool | Action | Risk Level | Required Scope |
 | :--- | :--- | :--- | :--- |
-| `dictionary_lookup` | Read-only search | Low / Zero-risk | `tools:read` |
+| `dictionary_lookup` | Read-only search | Low / Read-only | `tools:read` |
 | `update_record` | Mutates data | Moderate risk | `tools:write` |
 | `admin_purge_cache` | Flushes system state | High risk / Privileged | `admin:access` |
 | `generate_audio` | Invokes GPU proxy | High cost per call | `audio:generate` |
 
-Because all tools are dispatched over the **same multiplexed endpoint**, gating `/mcp` at the HTTP route level cannot prevent a client holding `tools:read` from invoking `admin_purge_cache`.
+Gating `/mcp` at the HTTP route level cannot prevent a token carrying `tools:read` from invoking `admin_purge_cache`.
 
 ---
 
-## 2. Context-Propagated `auth.TokenInfo`
+## 2. Declarative Per-Tool Gating with `authutil.RequireScope`
 
-The official `go-sdk/auth.RequireBearerToken` middleware calls `AuthServer.VerifyToken` and populates `*auth.TokenInfo` (containing `UserID`, `Scopes`, and `Expiration`) on Go's request context.
-
-Downstream tool handlers read scopes from `auth.TokenInfoFromContext(ctx)` (with a fallback to `ClaimsFromContext(ctx)` for custom test harnesses):
+`sdkauth.RequireBearerToken` validates the Bearer JWT at ingress and stores `*sdkauth.TokenInfo` (`UserID`, `Scopes`, `Expiration`) in the request context. Wrap privileged tool handlers directly at registration time using `authutil.RequireScope` from [`github.com/ghchinoy/mcpkit/authutil`](https://github.com/ghchinoy/mcpkit):
 
 ```go
-info := sdkauth.TokenInfoFromContext(ctx)
-if !tokenInfoHasScope(info, "admin:access") {
-    // Deny tool execution
-}
-```
+import (
+    "github.com/ghchinoy/mcpkit/authutil"
+    "github.com/modelcontextprotocol/go-sdk/mcp"
+)
 
----
-
-## 3. Generic Type-Safe Tool Decorators
-
-Using Go generics, wrap any tool handler with `RequireScope[In, Out any]` without repeating authorization checks inside business logic:
-
-```go
-func RequireScope[In, Out any](
-    requiredScope string,
-    handler func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, Out, error),
-) func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, Out, error) {
-    return func(ctx context.Context, req *mcp.CallToolRequest, args In) (*mcp.CallToolResult, Out, error) {
-        authorized := tokenInfoHasScope(sdkauth.TokenInfoFromContext(ctx), requiredScope)
-        if !authorized {
-            if claims, ok := ClaimsFromContext(ctx); ok {
-                authorized = HasScope(claims, requiredScope)
-            }
-        }
-        if !authorized {
-            var zeroOut Out
-            return &mcp.CallToolResult{
-                Content: []mcp.Content{
-                    &mcp.TextContent{
-                        Text: fmt.Sprintf(
-                            "Permission Denied: Caller lacks required OAuth scope %q. "+
-                                "Upgrade permissions at the authorization portal or request this scope from your administrator.",
-                            requiredScope,
-                        ),
-                    },
-                },
-                IsError: true,
-            }, zeroOut, nil
-        }
-        return handler(ctx, req, args)
-    }
-}
-```
-
----
-
-## 4. Declarative Tool Registration in `mcp.go`
-
-Combine `RequireScope` with explicit `ToolAnnotations` (`ReadOnlyHint`, `DestructiveHint`, `IdempotentHint`, `OpenWorldHint`):
-
-```go
 // Baseline read-only tool
 mcp.AddTool(server, &mcp.Tool{
     Name:        "dictionary_lookup",
@@ -109,11 +56,20 @@ mcp.AddTool(server, &mcp.Tool{
         IdempotentHint:  true,
         OpenWorldHint:   boolPtr(false),
     },
-}, RequireScope("admin:access", adminPurgeCacheHandler))
+}, authutil.RequireScope("admin:access", adminPurgeCacheHandler))
 ```
+
+When an unprivileged caller invokes `admin_purge_cache`, `authutil.RequireScope` halts execution before entering `adminPurgeCacheHandler` and returns an actionable `mcp.CallToolResult{IsError: true}` naming the missing scope so MCP clients can guide the user through step-up consent.
 
 ---
 
-## 5. Step-Up Guidance & Error Payloads
+## 3. Custom Middleware Compatibility (`RequireScopeWithFallback`)
 
-When an unprivileged client invokes a restricted tool, the server returns an `IsError: true` tool result naming the missing scope. AI clients read this error to inform the user or trigger an incremental consent flow instead of retrying blindly.
+Dual-protocol servers that share a custom OAuth verifier across MCP and A2A routes (for example, checking cached Firestore revocation claims) can use `authutil.RequireScopeWithFallback` without coupling `mcpkit` to a specific JWT library:
+
+```go
+authutil.RequireScopeWithFallback("admin:access", func(ctx context.Context, scope string) bool {
+    claims, ok := ClaimsFromContext(ctx)
+    return ok && authorizeScopes(claims, scope)
+}, adminPurgeCacheHandler)
+```

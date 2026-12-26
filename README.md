@@ -38,6 +38,9 @@ The official `modelcontextprotocol/go-sdk` supplies the wire protocol, transport
 git clone https://github.com/ghchinoy/mcp-server-go-template.git
 cd mcp-server-go-template
 
+# Set a shared local signing key (32+ bytes) so `make token` matches the running server
+export JWT_SIGNING_KEY="local-dev-signing-key-at-least-32-bytes-long!"
+
 # Run the server
 go run .
 ```
@@ -50,6 +53,7 @@ The server listens on `http://localhost:8080`:
 * **Health Check:** `http://localhost:8080/healthz`
 
 ### 2. Generate a Local Testing Token
+With the same `JWT_SIGNING_KEY` exported:
 ```bash
 make token UID=developer@example.com
 

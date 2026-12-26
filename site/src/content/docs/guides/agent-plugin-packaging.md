@@ -1,25 +1,28 @@
 ---
 title: Packaging as an Agent Plugin (v1.0.0)
-description: Packaging your Go MCP server into an Agent Plugin conforming to agent-plugins.org.
+description: Packaging your Go MCP server and skills as an Agent Plugin conforming to agent-plugins.org.
+sidebar:
+  order: 9
 ---
 
-Once your Go MCP server is operational, package it as an **[Agent Plugin](https://agent-plugins.org)** so assistants (Cursor, OpenCode, Claude Code) can discover both the MCP server and its accompanying **Agent Skills** in a single bundle.
+Package your Go MCP server as an **[Agent Plugin](https://agent-plugins.org)** so assistants (Cursor, OpenCode, Claude Code, Antigravity) can discover the remote MCP server (`mcp.json`) alongside companion Agent Skills (`skills/`) in a single bundle.
 
 ---
 
 ## 1. Package Structure
 
-An Agent Plugin bundle pairs your MCP server configuration (`mcp.json`) with declarative skills (`skills/`):
+Keep build-time or plugin-distributed skills in `skills/` and runtime MCP SEP-2640 skills embedded in `runtime_skills/`:
 
 ```text
 my-mcp-plugin/
 ├── plugin.json               # Plugin root manifest (name, version, metadata)
 ├── mcp.json                  # MCP server connection definitions
-├── skills/
+├── skills/                   # Agent Plugin distributed skills
 │   └── domain-analysis/
-│       ├── SKILL.md          # Agent instructions & prompt workflows
+│       ├── SKILL.md
 │       └── references/
-│           └── playbook.md   # Domain reference guides
+│           └── playbook.md
+├── runtime_skills/           # Embedded skills served over MCP SEP-2640
 ├── LICENSE
 └── README.md
 ```
@@ -28,7 +31,7 @@ my-mcp-plugin/
 
 ## 2. Manifest Configuration (`plugin.json`)
 
-Create `plugin.json` at the root, targeting the canonical **v1.0.0** schema:
+Create `plugin.json` at the root targeting the canonical **v1.0.0** schema:
 
 ```json
 {
@@ -50,7 +53,7 @@ Create `plugin.json` at the root, targeting the canonical **v1.0.0** schema:
 
 ## 3. Server Configuration (`mcp.json`)
 
-Declare your remote Streamable HTTP or local stdio endpoints in `mcp.json`:
+Declare your remote Streamable HTTP endpoint in `mcp.json`:
 
 ```json
 {
@@ -68,6 +71,6 @@ Declare your remote Streamable HTTP or local stdio endpoints in `mcp.json`:
 
 ## 4. Authoring Accompanying Skills
 
-Add `skills/<skill-name>/SKILL.md` documents providing instructions to AI agents on how and when to orchestrate your tools. 
+Add `SKILL.md` workflow documents explaining how and when to orchestrate your tools. To serve those exact same skills directly from your Go binary to any SEP-2640 MCP host, see the [Serving Agent Skills over MCP (SEP-2640)](/mcp-server-go-template/guides/serving-agent-skills/) guide.
 
-For advanced multi-plugin authoring, marketplace manifest generation, and automated validation scripts, refer to the [agent-plugin-authoring toolchain](https://github.com/ghchinoy/agent-skills/tree/main/plugins/agent-plugin-authoring).
+For advanced multi-plugin authoring and marketplace manifest generation, refer to the [agent-plugin-authoring toolchain](https://github.com/ghchinoy/agent-skills/tree/main/plugins/agent-plugin-authoring).

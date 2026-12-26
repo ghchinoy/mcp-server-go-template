@@ -1,6 +1,8 @@
 ---
 title: Adding Tools, Templates & Completions
 description: Defining type-safe MCP tools with explicit ToolAnnotations, dual-emit output, resource templates, and completions.
+sidebar:
+  order: 5
 ---
 
 ## 1. Defining Argument Structs
@@ -61,6 +63,9 @@ mcp.AddTool(server, &mcp.Tool{
 }, queryDatabaseHandler)
 ```
 
-## 4. Adding Resource Templates & Completions
+## 4. Adding Resource Templates, Completions & `SetCacheable`
 
-Register RFC 6570 URI templates with `server.AddResourceTemplate` (such as `lexicon://word/{word}` in `mcp.go`), wire prefix autocompletion in `ServerOptions.CompletionHandler`, and configure per-resource freshness hints (`ttlMs` and `cacheScope`) in `ServerOptions.SetCacheable`.
+* Register RFC 6570 URI templates with `server.AddResourceTemplate` (such as `lexicon://word/{word}` in `mcp.go`).
+* Wire prefix autocompletion in `ServerOptions.CompletionHandler`.
+* Configure per-resource freshness hints (`ttlMs` and `cacheScope`) in `ServerOptions.SetCacheable`, preserving any positive `cacheable.TTLMs` already set by extensions such as `mcpkit/skills`.
+* Use lock-free `runtime/metrics` (as in `template://stats`) rather than `runtime.ReadMemStats` when exposing runtime telemetry resources.

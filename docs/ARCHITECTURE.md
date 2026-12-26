@@ -1,10 +1,20 @@
 # Architecture Deep Dive: mcp-server-go-template
 
-This document outlines the technical architecture of `mcp-server-go-template` on Go 1.27.5, `github.com/modelcontextprotocol/go-sdk` v1.9.1, and the MCP `2026-07-28` specification.
+This document outlines the technical architecture of `mcp-server-go-template` on Go 1.27.5, `github.com/modelcontextprotocol/go-sdk` v1.9.1, [`github.com/ghchinoy/mcpkit`](https://github.com/ghchinoy/mcpkit) v0.2.2, and the MCP `2026-07-28` specification.
 
 ---
 
-## 1. Request Lifecycle Overview
+## 1. Three-Layer Separation
+
+| Layer | Repository / Package | Responsibilities |
+| :--- | :--- | :--- |
+| **Spec Core** | [`modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk) | Wire protocol, transports, JSON Schema validation, `go-sdk/auth` and `go-sdk/oauthex` primitives, middleware seams |
+| **Operational Plumbing** | [`github.com/ghchinoy/mcpkit`](https://github.com/ghchinoy/mcpkit) | `transport`, `netsec`, `telemetry`, `authutil`, and `skills` (SEP-2640 `fs.FS` adapter) |
+| **Application** | `package main` (`main.go`, `mcp.go`, `auth.go`) | Domain tools, prompts, resources, embedded `runtime_skills/`, OAuth AS storage and consent UI, CLI, Dockerfile, CI, `scripts/observability.sh` |
+
+---
+
+## 2. Request Lifecycle Overview
 
 ![Go MCP Server Ingress Architecture](images/architecture.webp)
 
@@ -12,86 +22,82 @@ This document outlines the technical architecture of `mcp-server-go-template` on
 Incoming Client Request (Cursor / OpenCode / Claude / Spark / agy)
                           │
                           ▼
-             ┌─────────────────────────────┐
-             │ http.NewCrossOriginProtection│
-             └──────────────┬──────────────┘
+             ┌───────────────────────────────┐
+             │ http.NewCrossOriginProtection  │
+             │ + optional OTel ServerHooks    │
+             └──────────────┬────────────────┘
                             ▼
-             ┌─────────────────────────────┐
-             │  sdkauth.RequireBearerToken │
-             │ (HS256 JWT v5 + RFC 8707 aud)│
-             │   (auth.TokenInfo in ctx)   │
-             └──────────────┬──────────────┘
+             ┌───────────────────────────────┐
+             │ mcpkit/netsec: IPRateLimiter   │
+             │ (IPv6 /64 O(1) LRU) + MaxBody  │
+             └──────────────┬────────────────┘
                             ▼
-             ┌─────────────────────────────┐
-             │    McpMultiplexerHandler    │
-             └──────────────┬──────────────┘
+             ┌───────────────────────────────┐
+             │  sdkauth.RequireBearerToken    │
+             │ (HS256 JWT v5, issuer, aud)    │
+             │   (auth.TokenInfo in ctx)      │
+             └──────────────┬────────────────┘
+                            ▼
+             ┌───────────────────────────────┐
+             │  mcpkit/transport.Multiplexer  │
+             └──────────────┬────────────────┘
                             │
         ┌───────────────────┴───────────────────┐
         ▼                                       ▼
 ┌──────────────────────┐              ┌──────────────────────┐
 │ Streamable HTTP (/mcp)│             │  Legacy SSE (/sse)   │
 │ Stateless + 2026-07-28│             │  (GET /sse stream)   │
-│ OnRequestSummary     │              │                      │
+│ StreamKeepAlive (25s) │             │  X-Accel-Buffering   │
 └──────────┬───────────┘              └──────────┬───────────┘
            │                                     │
            └──────────────────┬──────────────────┘
                               ▼
-             ┌─────────────────────────────┐
-             │      MCP Server Router      │
-             │  (SetCacheable + Complete)  │
-             │                             │
-             │  ┌───────────────────────┐  │
-             │  │   Baseline Tools      │  │
-             │  │ (echo, dict_lookup)   │  │
-             │  └───────────────────────┘  │
-             │  ┌───────────────────────┐  │
-             │  │ RequireScope Decorator│  │
-             │  │ (admin_purge_cache)   │  │
-             │  └───────────────────────┘  │
-             └─────────────────────────────┘
+             ┌───────────────────────────────┐
+             │ mcpkit/telemetry Middleware    │
+             │ (Cloud Logging, trace, us)     │
+             └──────────────┬────────────────┘
+                            ▼
+             ┌───────────────────────────────┐
+             │      MCP Server Router         │
+             │  (SetCacheable + Complete)     │
+             │                                │
+             │  ┌──────────────────────────┐  │
+             │  │ Baseline Tools & Prompts │  │
+             │  ├──────────────────────────┤  │
+             │  │ authutil.RequireScope    │  │
+             │  ├──────────────────────────┤  │
+             │  │ SEP-2640 mcpkit/skills   │  │
+             │  └──────────────────────────┘  │
+             └────────────────────────────────┘
 ```
 
 ---
 
-## 2. Dual-Transport Multiplexing
+## 3. Dual-Transport Multiplexing & Stream Safety
 
 `transport.Multiplexer` (from [`github.com/ghchinoy/mcpkit/transport`](https://github.com/ghchinoy/mcpkit)) combines `mcp.NewStreamableHTTPHandler` and `mcp.NewSSEHandler` across `/mcp`, `/sse`, and `/{$}`:
 
-1. `GET` with `X-Mcp-Force-Sse: true` &rarr; Routes to `SSEHandler` (restricted to `GET` so Streamable-HTTP clients sending the header on bare `POST` handshakes are never misrouted).
-2. `MCP-Protocol-Version` header (SEP-2243), `Mcp-Session-Id` header, or `DELETE` method &rarr; Routes to `StreamableHTTPHandler`.
-3. `POST` request without a `?sessionId=` query parameter &rarr; Routes to `StreamableHTTPHandler`.
-4. `GET` or `POST` with `?sessionId=` &rarr; Routes to `SSEHandler`.
+1. `GET` with `X-Mcp-Force-Sse: true` routes to `SSEHandler` (restricted to `GET` so Streamable HTTP clients sending the header on bare `POST` handshakes are never misrouted).
+2. `MCP-Protocol-Version` header (SEP-2243), `Mcp-Session-Id` header, `DELETE` method, or `POST` without a query string routes to `StreamableHTTPHandler` without parsing URL queries.
+3. `POST` with a `?sessionId=` query parameter and `GET` requests route to `SSEHandler`, setting `X-Accel-Buffering: no` on `GET` responses.
+4. `transport.NewHTTPServer` leaves `WriteTimeout: 0` so long-lived `subscriptions/listen` and legacy `GET /sse` streams stay open past 60 seconds, while `Stateless: true`, `PropagateRequestCancellation: true`, and `StreamKeepAlive: 25s` govern stream lifetimes without server-initiated `ping` RPCs.
 
 ---
 
-## 3. Stateless Serverless Execution & Caching
+## 4. Zero-Trust OAuth 2.1, Rate Limiting & SSRF Defense
 
-Configuring `StreamableHTTPOptions` via [`github.com/ghchinoy/mcpkit/transport`](https://github.com/ghchinoy/mcpkit) eliminates session fragility on Cloud Run, AWS ECS, and Fly.io:
+The server combines `go-sdk/auth`, `go-sdk/oauthex`, `mcpkit/netsec`, and `mcpkit/authutil`:
 
-- `Stateless: true`: Treats every POST request as an independent, atomic execution unit with zero in-memory session state.
-- `PropagateRequestCancellation: true`: Cancels in-flight Go tool contexts when a client disconnects under MCP `2026-07-28`.
-- `StreamKeepAlive: 25 * time.Second`: Writes SSE comment keep-alives on long-lived POST streams to prevent reverse-proxy idle timeouts.
-- `OnRequestSummary`: Emits redacted JSON-RPC method telemetry to `log/slog` after `MaxRequestBodyBytes` enforcement.
-- `SetCacheable` & `SchemaCache`: Advertises SEP-2549 `ttlMs` and `cacheScope` freshness hints on `server/discover`, list responses, and `resources/read`, while caching JSON Schema 2020-12 reflection.
-
----
-
-## 4. Zero-Trust OAuth 2.1 & SSRF Defense
-
-The server acts as both an **OAuth 2.1 Resource Server** (using `go-sdk/auth` and `go-sdk/oauthex`) and an **Authorization Server**:
-
-- **RFC 9728:** `sdkauth.ProtectedResourceMetadataHandler` serves Protected Resource Metadata at `/.well-known/oauth-protected-resource` (plus `/mcp` and `/sse` path-scoped aliases).
-- **RFC 8414 & RFC 9207:** `/.well-known/oauth-authorization-server` advertises endpoints and `/authorize` includes `iss` on redirects.
-- **RFC 7591 & Live CIMD:** `POST /api/oauth/register` handles public Dynamic Client Registration, while HTTPS `client_id` URLs resolve live through `SafeHTTPClient()` with strict `redirect_uri` verification.
-- **RFC 7636 & RFC 8707:** Enforces mandatory PKCE `S256` on `/api/oauth/token` and validates `aud` resource claims via `oauthex.MatchesResource`.
-- **SSRF Defense:** `netsec.SafeHTTPClient()` (from [`github.com/ghchinoy/mcpkit/netsec`](https://github.com/ghchinoy/mcpkit)) blocks loopback, RFC 1918 private, link-local, multicast, and unspecified IP addresses in `DialContext`, allows HTTPS-only redirects, and caps metadata payloads at 64 KiB.
+- **RFC 9728, RFC 8414 & RFC 9207:** `sdkauth.ProtectedResourceMetadataHandler` serves Protected Resource Metadata at `/.well-known/oauth-protected-resource` (plus `/mcp` and `/sse`), while `/.well-known/oauth-authorization-server` advertises endpoints and `/authorize` binds `iss`.
+- **RFC 7591 DCR & Live CIMD:** `POST /api/oauth/register` registers bounded public clients (`maxRegisteredClients = 4096`), while HTTPS `client_id` URLs resolve live through `authutil.FetchCIMD` backed by a pooled `netsec.SafeHTTPClient()`.
+- **SSRF Defense:** `netsec.SafeHTTPClient()` blocks loopback, RFC 1918 private, link-local, `0.0.0.0/8`, RFC 6598 CGNAT (`100.64.0.0/10`), NAT64 (`64:ff9b::/96`), IPv4-mapped IPv6, multicast, and unspecified ranges via `net/netip.Addr.Unmap()`, refuses CIMD redirects, and caps metadata payloads at 64 KiB.
+- **Rate Limiting & Proxy Extraction:** `netsec.DefaultRateLimiters()` enforces bounded IPv6 `/64` O(1) LRU token buckets and `netsec.MaxBodyBytes` using right-to-left `TRUSTED_PROXY_HOPS` `X-Forwarded-For` extraction.
+- **Production Fail-Closed Checks:** When `K_SERVICE` is set on Cloud Run, startup requires a 32+ byte `JWT_SIGNING_KEY` and `/authorize` returns `501 Not Implemented` until an identity provider is wired.
 
 ---
 
-## 5. Granular Tool Authorization & Least Privilege
+## 5. Granular Tool Authorization, Telemetry & SEP-2640 Skills
 
-Authentication (verifying identity) is decoupled from Authorization (verifying tool permissions):
-
-1. **Ingress Verification:** `sdkauth.RequireBearerToken` invokes `AuthServer.VerifyToken`, validates HS256 JWT v5 signatures, expiration, and RFC 8707 audience claims, and stores `*sdkauth.TokenInfo` in `context.Context`.
-2. **Generic Scope Decorators:** Privileged tool handlers wrap business logic with `RequireScope[In, Out](requiredScope, handler)`.
-3. **Execution Boundary:** When an unprivileged caller invokes a restricted tool (for example, calling `admin_purge_cache` with only `tools:read`), `RequireScope` halts execution before touching handler logic and returns an actionable `CallToolResult{IsError: true}` response.
+- **Per-Tool Least Privilege:** `authutil.RequireScope[In, Out]` inspects `*sdkauth.TokenInfo` before entering privileged tool handlers (`admin_purge_cache`), returning an actionable `CallToolResult{IsError: true}` when scopes are missing.
+- **Cloud Logging Telemetry:** `telemetry.MCPTelemetryMiddleware` emits one canonical `mcp_request_completed` JSON record per call (`method`, `tool`/`prompt`/`resource`, `sub`, `client_name`, `client_version`, `transport`, `protocol_version`, `duration_ms`, `duration_us`, `is_error`, `ok`), while `telemetry.StatelessServerLogger` silences ephemeral stateless session lifecycle chatter.
+- **SEP-2640 Skills (`io.modelcontextprotocol/skills`):** `mcpkit/skills` embeds `runtime_skills/`, rejects symlinks, enforces `512`-file and `16 MiB` limits before reading files into memory, precomputes UTF-8 text and `sha256:` digests, and serves `skills/list`, `skills/get`, `resources/directory/read`, and `skill://` `resources/read` handlers.

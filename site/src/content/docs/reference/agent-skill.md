@@ -1,30 +1,32 @@
 ---
-title: Bundled Agent Skill
-description: How AI coding assistants utilize the mcp-go-scaffolder skill to build custom MCP servers.
+title: Bundled Agent Skills
+description: Distinguishing the build-time mcp-go-scaffolder skill from runtime SEP-2640 skills embedded in the server binary.
+sidebar:
+  order: 2
 ---
 
-## Overview
+## Build-Time vs. Runtime Skills
 
-This repository packages a standardized Agent Skill conforming to [agentskills.io](https://agentskills.io) located at `skills/mcp-go-scaffolder/SKILL.md`.
+This repository separates developer scaffolding skills from runtime skills served over MCP:
 
-## Using the Skill in AI Assistants
+| Directory | Audience | How It Is Loaded |
+| :--- | :--- | :--- |
+| `skills/mcp-go-scaffolder/` | Developers and AI coding assistants modifying this repository | Loaded locally by Cursor, OpenCode, Claude Code, or Antigravity |
+| `runtime_skills/` | End-user MCP clients connected to your deployed server | Compiled into the Go binary via `//go:embed runtime_skills` and served over SEP-2640 (`mcpkit/skills`) |
 
-When loaded into an AI coding assistant (Cursor, OpenCode, Claude Code, Gemini CLI), the skill provides autonomous step-by-step guidance.
+---
 
-### Quickstart Prompt
+## Using `mcp-go-scaffolder` in AI Assistants
+
 Open your coding assistant in this repository and prompt:
 
-> *"Let's start building a production-grade MCP server using the Go template."*
+> *"Follow skills/mcp-go-scaffolder/SKILL.md and scaffold a new MCP tool for querying SQLite with dual-emit outputs, explicit ToolAnnotations, SEP-2549 caching, and StreamableClientTransport tests."*
 
-Or with a specific domain goal:
+### Autonomous Scaffolding Workflow
 
-> *"Scaffold a new MCP tool for querying SQLite with dual-emit outputs and integration tests."*
-
-### Autonomous Workflow
-1. **Elicits Tool Specifications:** Gathers custom domain tools, parameters, and database integrations.
-2. **Scaffolds Type-Safe Structs:** Generates `jsonschema` struct tags.
-3. **Adds Dual-Emit Handlers:** Implements both Markdown and typed JSON outputs.
-4. **Wires Ingress Multiplexing:** Configures stateless Streamable HTTP and SSE routing.
-5. **Runs Self-Verification:** Writes integration tests in `main_test.go` and executes `go test`.
+1. **Gathers Domain Requirements:** Tool names, argument schemas, explicit risk boundaries (`ToolAnnotations`), resource templates, and auth strategy.
+2. **Imports Shared Plumbing from `mcpkit`:** Uses `mcpkit/transport`, `mcpkit/netsec`, `mcpkit/telemetry`, `mcpkit/authutil`, and `mcpkit/skills` instead of hand-writing boilerplate.
+3. **Scaffolds Typed Handlers:** Generates `jsonschema` tagged structs, dual-emit Markdown + JSON outputs, and `authutil.RequireScope` decorators.
+4. **Runs Verification Gates:** Writes `-race` integration tests and verifies `go vet`, `go test -race`, and `govulncheck`.
 
 For advanced multi-plugin authoring and marketplace management, refer to the [agent-plugin-authoring toolchain](https://github.com/ghchinoy/agent-skills/tree/main/plugins/agent-plugin-authoring).
