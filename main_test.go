@@ -677,6 +677,24 @@ func TestMCPServer_SEP2640SkillsExtension(t *testing.T) {
 	if len(dirRes["resources"].([]any)) != 1 {
 		t.Errorf("resources/directory/read(references) len = %d, want 1", len(dirRes["resources"].([]any)))
 	}
+
+	// Regression: valid JSON-RPC 2.0 request omitting "params" must not panic
+	// in MCPTelemetryMiddleware or setCacheablePolicy.
+	omitReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":4,"method":"skills/list"}`))
+	if err != nil {
+		t.Fatalf("http.NewRequestWithContext(skills/list omit params) failed: %v", err)
+	}
+	omitReq.Header.Set("Content-Type", "application/json")
+	omitReq.Header.Set("Accept", "application/json, text/event-stream")
+	omitResp, err := http.DefaultClient.Do(omitReq)
+	if err != nil {
+		t.Fatalf("POST /mcp (skills/list without params) failed: %v", err)
+	}
+	omitBody, _ := io.ReadAll(omitResp.Body)
+	omitResp.Body.Close()
+	if omitResp.StatusCode != http.StatusOK || !strings.Contains(string(omitBody), `"skill://dictionary-analyst/SKILL.md"`) {
+		t.Errorf("POST /mcp (skills/list without params) status=%d body=%s, want 200 with dictionary-analyst skill", omitResp.StatusCode, string(omitBody))
+	}
 }
 
 type bearerRoundTripper struct {

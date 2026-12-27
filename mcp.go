@@ -259,27 +259,27 @@ func NewMCPServerWithHooks(logger *slog.Logger, hooks *telemetry.ServerHooks) *m
 // setCacheablePolicy applies SEP-2549 client caching hints across discover, list,
 // and resource read responses.
 func setCacheablePolicy(_ context.Context, req mcp.Request, cacheable *mcp.Cacheable) {
-	switch params := req.GetParams().(type) {
-	case *mcp.ReadResourceParams:
-		if params.URI == statsResourceURI {
-			cacheable.TTLMs = 0
-			cacheable.CacheScope = "private"
-			return
+	if req != nil && mcp.HasParams(req) {
+		if params, ok := req.GetParams().(*mcp.ReadResourceParams); ok {
+			if params.URI == statsResourceURI {
+				cacheable.TTLMs = 0
+				cacheable.CacheScope = "private"
+				return
+			}
+			if strings.HasPrefix(params.URI, lexiconResourcePrefix) || skills.IsSkillResourceURI(params.URI) {
+				cacheable.TTLMs = lexiconEntryCacheTTLMs
+				cacheable.CacheScope = "public"
+				return
+			}
 		}
-		if strings.HasPrefix(params.URI, lexiconResourcePrefix) || skills.IsSkillResourceURI(params.URI) {
-			cacheable.TTLMs = lexiconEntryCacheTTLMs
-			cacheable.CacheScope = "public"
-			return
-		}
-	default:
-		// Preserve explicit TTLs already set by extension handlers (e.g. mcpkit/skills).
-		if cacheable.TTLMs > 0 {
-			return
-		}
-		// server/discover, tools/list, prompts/list, resources/list, resources/templates/list
-		cacheable.TTLMs = listCacheTTLMs
-		cacheable.CacheScope = "public"
 	}
+	// Preserve explicit TTLs already set by extension handlers (e.g. mcpkit/skills).
+	if cacheable.TTLMs > 0 {
+		return
+	}
+	// server/discover, tools/list, prompts/list, resources/list, resources/templates/list
+	cacheable.TTLMs = listCacheTTLMs
+	cacheable.CacheScope = "public"
 }
 
 // completionHandler serves argument autocompletion for guided-lookup prompt and
