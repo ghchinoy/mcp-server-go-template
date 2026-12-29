@@ -1,6 +1,6 @@
 # Architecture Deep Dive: mcp-server-go-template
 
-This document outlines the technical architecture of `mcp-server-go-template` on Go 1.27.5, `github.com/modelcontextprotocol/go-sdk` v1.9.1, [`github.com/ghchinoy/mcpkit`](https://github.com/ghchinoy/mcpkit) v0.3.0, and the MCP `2026-07-28` specification.
+This document outlines the technical architecture of `mcp-server-go-template` on Go 1.27.5, `github.com/modelcontextprotocol/go-sdk` v1.9.1, [`github.com/ghchinoy/mcpkit`](https://github.com/ghchinoy/mcpkit) v0.3.1, and the MCP `2026-07-28` specification.
 
 ---
 

@@ -758,9 +758,10 @@ func TestMCPServer_OptInFeedback(t *testing.T) {
 	callRes, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name: feedback.DefaultToolName,
 		Arguments: map[string]any{
-			"message":  "Template feedback round-trip verified.",
+			"message":  "Template feedback round-trip verified (Namárië).",
 			"category": "ux",
 			"rating":   5,
+			"context":  map[string]string{"lemma": "Dúnadan"},
 		},
 	})
 	if err != nil {
@@ -774,6 +775,9 @@ func TestMCPServer_OptInFeedback(t *testing.T) {
 	}
 	if !strings.Contains(logBuf.String(), `"sub":"feedback-user@example.com"`) {
 		t.Errorf("feedback log output = %q, want caller sub feedback-user@example.com", logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), `"lemma":"Dúnadan"`) {
+		t.Errorf("feedback log output = %q, want UTF-8 context lemma Dúnadan preserved", logBuf.String())
 	}
 }
 
