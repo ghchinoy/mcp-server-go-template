@@ -1,6 +1,6 @@
 # Architecture Deep Dive: mcp-server-go-template
 
-This document outlines the technical architecture of `mcp-server-go-template` on Go 1.27.5, `github.com/modelcontextprotocol/go-sdk` v1.9.1, [`github.com/ghchinoy/mcpkit`](https://github.com/ghchinoy/mcpkit) v0.2.2, and the MCP `2026-07-28` specification.
+This document outlines the technical architecture of `mcp-server-go-template` on Go 1.27.5, `github.com/modelcontextprotocol/go-sdk` v1.9.1, [`github.com/ghchinoy/mcpkit`](https://github.com/ghchinoy/mcpkit) v0.3.0, and the MCP `2026-07-28` specification.
 
 ---
 
@@ -9,7 +9,7 @@ This document outlines the technical architecture of `mcp-server-go-template` on
 | Layer | Repository / Package | Responsibilities |
 | :--- | :--- | :--- |
 | **Spec Core** | [`modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk) | Wire protocol, transports, JSON Schema validation, `go-sdk/auth` and `go-sdk/oauthex` primitives, middleware seams |
-| **Operational Plumbing** | [`github.com/ghchinoy/mcpkit`](https://github.com/ghchinoy/mcpkit) | `transport`, `netsec`, `telemetry`, `authutil`, and `skills` (SEP-2640 `fs.FS` adapter) |
+| **Operational Plumbing** | [`github.com/ghchinoy/mcpkit`](https://github.com/ghchinoy/mcpkit) | `transport`, `netsec`, `telemetry`, `authutil`, `skills` (SEP-2640 `fs.FS` adapter), and opt-in `feedback` (`send_feedback` tool + pluggable sinks) |
 | **Application** | `package main` (`main.go`, `mcp.go`, `auth.go`) | Domain tools, prompts, resources, embedded `runtime_skills/`, OAuth AS storage and consent UI, CLI, Dockerfile, CI, `scripts/observability.sh` |
 
 ---

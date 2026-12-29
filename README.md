@@ -75,6 +75,7 @@ make test
 * **`dictionary_lookup`** (*Title:* "Dictionary Lookup"): Searches vocabulary terms across definitions, parts of speech, and categories.
 * **`system_info`** (*Title:* "System Diagnostics"): Returns runtime OS, architecture, Go version, CPU count, and uptime.
 * **`admin_purge_cache`** (*Title:* "Purge System Cache"): Privileged destructive tool gated by `RequireScope("admin:access", adminPurgeCacheHandler)`.
+* **Optional `send_feedback` ([`mcpkit/feedback`](https://github.com/ghchinoy/mcpkit)):** Strictly opt-in feedback tool with pluggable sinks (`SlogSink`, bounded `JSONLSink`, SSRF-safe `WebhookSink`, or custom `Sink`) and per-caller rate limiting; omitted by default until a server calls `feedback.Attach`.
 
 ### Exposed Prompts & Argument Completions
 * **`guided-lookup`**: Guided dictionary analysis workflow with live prefix autocompletion via `ServerOptions.CompletionHandler`.

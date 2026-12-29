@@ -15,8 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ghchinoy/mcpkit/feedback"
 	"github.com/ghchinoy/mcpkit/netsec"
 	"github.com/ghchinoy/mcpkit/skills"
+	"github.com/ghchinoy/mcpkit/telemetry"
 	"github.com/ghchinoy/mcpkit/transport"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
@@ -694,6 +696,84 @@ func TestMCPServer_SEP2640SkillsExtension(t *testing.T) {
 	omitResp.Body.Close()
 	if omitResp.StatusCode != http.StatusOK || !strings.Contains(string(omitBody), `"skill://dictionary-analyst/SKILL.md"`) {
 		t.Errorf("POST /mcp (skills/list without params) status=%d body=%s, want 200 with dictionary-analyst skill", omitResp.StatusCode, string(omitBody))
+	}
+}
+
+func TestMCPServer_OptInFeedback(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := telemetry.NewCloudLoggingLogger(&logBuf, slog.LevelInfo)
+	mcpServer := NewMCPServer(logger)
+	authServer := NewAuthServer(serverName, logger)
+
+	ts := httptest.NewServer(buildHTTPMux(mcpServer, authServer, true, logger))
+	defer ts.Close()
+
+	token, err := authServer.GenerateAccessTokenForResource(
+		"feedback-user@example.com",
+		[]string{"tools:read", "tools:execute"},
+		time.Hour,
+		ts.URL,
+		ts.URL+"/mcp",
+	)
+	if err != nil {
+		t.Fatalf("GenerateAccessTokenForResource(feedback-user) err = %v, want nil", err)
+	}
+
+	httpClient := &http.Client{
+		Transport: &bearerRoundTripper{token: token},
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "feedback-test-client", Version: "1.0.0"}, nil)
+	cs, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{
+		Endpoint:             ts.URL + "/mcp",
+		HTTPClient:           httpClient,
+		DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("client.Connect(%q) err = %v, want nil", ts.URL+"/mcp", err)
+	}
+	defer cs.Close()
+
+	// By default, send_feedback must NOT be registered.
+	defaultTools, err := cs.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("cs.ListTools(default) err = %v, want nil", err)
+	}
+	for _, tool := range defaultTools.Tools {
+		if tool.Name == feedback.DefaultToolName {
+			t.Fatalf("default NewMCPServer registered %q; want strictly opt-in", feedback.DefaultToolName)
+		}
+	}
+
+	// Explicitly opt in via feedback.Attach with SlogSink.
+	if err := feedback.Attach(mcpServer, &feedback.Options{
+		Sink:          feedback.NewSlogSink(logger),
+		ServerName:    serverName,
+		ServerVersion: serverVersion,
+		RequiredScope: "tools:read",
+		Logger:        logger,
+	}); err != nil {
+		t.Fatalf("feedback.Attach(mcpServer, SlogSink) err = %v, want nil", err)
+	}
+
+	callRes, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
+		Name: feedback.DefaultToolName,
+		Arguments: map[string]any{
+			"message":  "Template feedback round-trip verified.",
+			"category": "ux",
+			"rating":   5,
+		},
+	})
+	if err != nil {
+		t.Fatalf("cs.CallTool(%q) err = %v, want nil", feedback.DefaultToolName, err)
+	}
+	if callRes.IsError {
+		t.Fatalf("cs.CallTool(%q).IsError = true, want false; content=%+v", feedback.DefaultToolName, callRes.Content)
+	}
+	if !strings.Contains(logBuf.String(), `"event":"mcp_feedback_received"`) {
+		t.Errorf("feedback log output = %q, want event mcp_feedback_received", logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), `"sub":"feedback-user@example.com"`) {
+		t.Errorf("feedback log output = %q, want caller sub feedback-user@example.com", logBuf.String())
 	}
 }
 
