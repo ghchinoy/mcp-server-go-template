@@ -7,13 +7,13 @@ sidebar:
 
 ## Three-Layer Architecture
 
-This template separates protocol wire handling, reusable operational plumbing, and application-specific code into three distinct layers:
+This template splits wire protocol handling, shared plumbing, and domain code into three layers. Each layer has a clear owner:
 
 | Layer | Repository / Package | Responsibilities |
 | :--- | :--- | :--- |
-| **Spec Core** | [`modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk) | MCP `2026-07-28` wire protocol, transports, JSON Schema validation, `go-sdk/auth` and `go-sdk/oauthex` primitives, middleware seams |
-| **Operational Plumbing** | [`github.com/ghchinoy/mcpkit`](https://github.com/ghchinoy/mcpkit) | `transport` (`NewMultiplexer`, `NewHTTPServer`), `netsec` (`SafeHTTPClient`, `ClientIP`, IPv6 `/64` O(1) LRU `IPRateLimiter`, `MaxBodyBytes`), `telemetry` (Cloud Logging JSON, trace correlation, `MCPTelemetryMiddleware`, `StatelessServerLogger`, `ServerHooks`), `authutil` (`RequireScope`, `FetchCIMD`, RFC 8252/8707 helpers), `skills` (SEP-2640 `fs.FS` adapter) |
-| **Application** | `package main` (`main.go`, `mcp.go`, `auth.go`) | Domain tools, prompts, resources, embedded `runtime_skills/`, OAuth AS storage and consent flows, CLI, Dockerfile, CI, `scripts/observability.sh` |
+| **Spec Core** | [`modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk) | MCP `2026-07-28` wire protocol, transports, JSON Schema checks, `auth` / `oauthex` types, and middleware hooks |
+| **Shared Plumbing** | [`github.com/ghchinoy/mcpkit`](https://github.com/ghchinoy/mcpkit) | `transport` (HTTP + stdio), `netsec` (SSRF, CORS, rate limits), `telemetry` (Cloud Logging, traces, redaction), `authutil` (OAuth 2.1, CIMD cache, scopes), `skills` (SEP-2640), and opt-in `feedback` |
+| **Application** | `package main` (`main.go`, `mcp.go`, `auth.go`) | Domain tools, prompts, resources, embedded `runtime_skills/`, OAuth storage and consent UI, CLI, Dockerfile, and CI |
 
 ---
 
@@ -39,8 +39,8 @@ Client (Cursor / OpenCode / Claude / Spark / agy)
 └──────────────────────────────┬──────────────────────────────┘
                                ▼
 ┌─────────────────────────────────────────────────────────────┐
-│  go-sdk/auth.RequireBearerToken                             │
-│  (HS256 JWT v5, type=access, issuer, RFC 8707 aud)          │
+│  authutil.RequireBearerTokenDynamic (wrapping go-sdk/auth)  │
+│  (HS256 JWT v5, issuer, RFC 8707 aud, 503 Retry-After)      │
 └──────────────────────────────┬──────────────────────────────┘
                                ▼
 ┌─────────────────────────────────────────────────────────────┐

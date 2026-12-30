@@ -24,15 +24,15 @@ This guide details the five architectural pillars implemented in `mcp-server-go-
 
 The server combines `github.com/modelcontextprotocol/go-sdk/auth`, `github.com/modelcontextprotocol/go-sdk/oauthex`, `mcpkit/netsec`, and `mcpkit/authutil`:
 
-1. **RFC 9728 Protected Resource Metadata:** Served via `sdkauth.ProtectedResourceMetadataHandler` at `/.well-known/oauth-protected-resource` (plus `/mcp` and `/sse` path-scoped aliases) and referenced by `WWW-Authenticate` challenges.
-2. **RFC 8414 & RFC 9207:** Advertises authorization endpoints and includes `iss` on authorization redirects.
-3. **RFC 7591 DCR & Live CIMD:** Supports Dynamic Client Registration alongside HTTPS Client ID Metadata Documents resolved through `authutil.FetchCIMD` and `netsec.SafeHTTPClient()`, which blocks loopback, RFC 1918 private, link-local, multicast, and unspecified IP addresses in `DialContext`, enforces HTTPS-only redirects, and caps response sizes at 64 KiB.
-4. **RFC 7636 & RFC 8707:** Enforces mandatory PKCE `S256` and validates `aud` resource claims via `authutil.MatchesAnyResource` (`oauthex.MatchesResource`). Bearer tokens are accepted strictly in the `Authorization` header (query-string tokens are rejected per OAuth 2.1).
+1. **RFC 9728 Protected Resource Metadata:** `authutil.ProtectedResourceMetadataHandler` serves per-request metadata at `/.well-known/oauth-protected-resource` (plus `/mcp` and `/sse` aliases). `authutil.RequireBearerTokenDynamic` injects `resource_metadata` into `WWW-Authenticate` challenges and maps `authutil.ErrTemporarilyUnavailable` verifier errors to `HTTP 503` + `Retry-After`.
+2. **RFC 8414 & RFC 9207:** `authutil.AuthServerMetadataHandler` serves discovery JSON (omitting empty `jwks_uri` fields for HMAC servers), and `authutil.BuildAuthorizationRedirect` binds `iss` on authorization redirects.
+3. **RFC 7591 DCR & Cached CIMD:** `authutil.ValidatePublicClientRegistration` validates public Dynamic Client Registration payloads. HTTPS Client ID Metadata Documents resolve through `authutil.CIMDCache` (bounded LRU, `Cache-Control`, `ETag` / `304`, per-URL singleflight) over `netsec.SafeHTTPClient()`, which blocks loopback, RFC 1918 private, link-local, CGNAT, NAT64, multicast, and unspecified ranges in `net.Dialer.Control` (preserving Happy Eyeballs), refuses CIMD redirects, and caps responses at 64 KiB.
+4. **RFC 7636 & RFC 8707:** `authutil.ParseAuthorizeRequest` and `authutil.VerifyPKCEVerifier` enforce strict constant-time PKCE `S256`, while `authutil.MatchesAnyResource` (`oauthex.MatchesResource`) checks `aud` resource claims. Bearer tokens are accepted only in the `Authorization` header (query-string tokens are rejected).
 5. **Bounded Rate Limiting & Body Guards:** `netsec.DefaultRateLimiters()` pairs right-to-left `TRUSTED_PROXY_HOPS` IP extraction (`netsec.ClientIP`) with bounded per-IP token buckets (`maxEntries=4096`) and `netsec.MaxBodyBytes` across `/api/oauth/register`, `/authorize`, `/api/oauth/token`, and burst-safe MCP ingress.
 
-## 4. Granular Per-Tool Scope Gating (`authutil.RequireScope`)
+## 4. Granular Per-Tool Scope Gating (`authutil.RequireScope` & `RequireAnyScope`)
 
-`sdkauth.RequireBearerToken` populates `*sdkauth.TokenInfo` in Go's request context. Wrapping privileged tools in the generic `authutil.RequireScope[In, Out any]` decorator verifies required scopes (`admin:access`, `tools:write`) before executing tool business logic, paired with complete `ToolAnnotations` (`ReadOnlyHint`, `DestructiveHint`, `IdempotentHint`, `OpenWorldHint`).
+`authutil.RequireBearerTokenDynamic` delegates token parsing to `sdkauth.RequireBearerToken`, which populates `*sdkauth.TokenInfo` in Go's request context. Wrapping privileged tools in `authutil.RequireScope[In, Out any]` or OR-semantics `authutil.RequireAnyScope[In, Out any]` verifies required scopes (`admin:access`, `tools:write`) before executing tool handlers, paired with complete `ToolAnnotations` (`ReadOnlyHint`, `DestructiveHint`, `IdempotentHint`, `OpenWorldHint`).
 
 ## 5. Sub-Millisecond Execution & SEP-2549 Caching
 

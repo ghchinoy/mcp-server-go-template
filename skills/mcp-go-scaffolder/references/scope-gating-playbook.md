@@ -1,6 +1,6 @@
 # Granular Scope Gating Playbook
 
-This playbook explains how to enforce per-tool authorization boundaries in Go MCP servers using `go-sdk/auth.TokenInfo` and the generic `authutil.RequireScope` decorator from [`github.com/ghchinoy/mcpkit/authutil`](https://github.com/ghchinoy/mcpkit).
+This playbook shows how to gate MCP tools by OAuth scope. It uses `go-sdk/auth.TokenInfo` and the generic decorators in [`github.com/ghchinoy/mcpkit/authutil`](https://github.com/ghchinoy/mcpkit).
 
 ## 1. Defining Scopes by Tool Risk
 
@@ -13,13 +13,13 @@ Assign explicit OAuth scopes to tools based on mutation risk and upstream cost:
 | `tools:write` | Data mutations and state updates | `update_record` |
 | `admin:access` | Destructive or privileged administrative actions | `admin_purge_cache` |
 
-## 2. Ingress Verification (`sdkauth.RequireBearerToken`)
+## 2. Ingress Verification (`authutil.RequireBearerTokenDynamic`)
 
-`AuthServer.RequireBearer` delegates HTTP bearer validation to `sdkauth.RequireBearerToken(a.VerifyToken, ...)`. When a valid HS256 JWT v5 passes signature, expiration, and RFC 8707 audience checks (`authutil.MatchesAnyResource`), the SDK attaches `*sdkauth.TokenInfo` (holding `UserID`, `Scopes`, and `Expiration`) to the request context.
+`AuthServer.RequireBearer` calls `authutil.RequireBearerTokenDynamic(a.VerifyToken, ...)`, which wraps `sdkauth.RequireBearerToken`. When a JWT passes signature, expiry, and `authutil.MatchesAnyResource` checks, the SDK stores `*sdkauth.TokenInfo` in the request context. That struct holds `UserID`, `Scopes`, and `Expiration`.
 
-## 3. Generic Per-Tool Decorator (`authutil.RequireScope`)
+## 3. Generic Per-Tool Decorators (`authutil.RequireScope` & `RequireAnyScope`)
 
-Import `github.com/ghchinoy/mcpkit/authutil` and wrap restricted tool handlers at registration time instead of repeating permission checks inside business logic:
+Import `github.com/ghchinoy/mcpkit/authutil` and wrap restricted tool handlers at registration time. That keeps scope checks out of business logic:
 
 ```go
 import (
@@ -41,11 +41,11 @@ mcp.AddTool(server, &mcp.Tool{
 }, authutil.RequireScope("admin:access", adminPurgeCacheHandler))
 ```
 
-When a caller lacks `admin:access` in `sdkauth.TokenInfoFromContext(ctx)`, `authutil.RequireScope` halts execution before invoking `adminPurgeCacheHandler` and returns a structured `mcp.CallToolResult{IsError: true}` explaining the missing scope.
+If `sdkauth.TokenInfoFromContext(ctx)` lacks `admin:access`, `authutil.RequireScope` stops before running `adminPurgeCacheHandler`. It returns a `mcp.CallToolResult{IsError: true}` explaining the missing scope. For OR semantics (such as `feedback:write` or `mcp:write`), wrap the handler with `authutil.RequireAnyScope([]string{"feedback:write", "mcp:write"}, handler)`.
 
 ### Migrating Servers with Custom Context Claims
 
-Servers that run a custom OAuth middleware (for example, sharing one verifier across MCP and A2A routes with cached Firestore revocation) can use `authutil.RequireScopeWithFallback` without coupling `mcpkit` to a specific JWT library:
+Servers with a custom OAuth middleware can use `authutil.RequireScopeWithFallback` (or `RequireAnyScopeWithFallback`). That keeps `mcpkit` free of JWT library lock-in:
 
 ```go
 authutil.RequireScopeWithFallback("admin:access", func(ctx context.Context, scope string) bool {

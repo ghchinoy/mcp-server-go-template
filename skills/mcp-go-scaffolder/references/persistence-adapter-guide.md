@@ -29,17 +29,22 @@ func (s *FirestoreAuthStore) SaveAuthCode(ctx context.Context, code AuthCode) er
     return err
 }
 
-// ConsumeAuthCode retrieves and deletes an authorization code to enforce single-use exchange.
+// ConsumeAuthCode atomically reads and deletes an authorization code inside a
+// Firestore transaction so concurrent replay attempts fail cleanly.
 func (s *FirestoreAuthStore) ConsumeAuthCode(ctx context.Context, code string) (*AuthCode, error) {
     docRef := s.client.Collection("mcp_auth_codes").Doc(code)
-    snap, err := docRef.Get(ctx)
-    if err != nil {
-        return nil, err
-    }
-    _, _ = docRef.Delete(ctx)
-
     var ac AuthCode
-    if err := snap.DataTo(&ac); err != nil {
+    err := s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+        snap, err := tx.Get(docRef)
+        if err != nil {
+            return err
+        }
+        if err := snap.DataTo(&ac); err != nil {
+            return err
+        }
+        return tx.Delete(docRef)
+    })
+    if err != nil {
         return nil, err
     }
     return &ac, nil
@@ -48,13 +53,14 @@ func (s *FirestoreAuthStore) ConsumeAuthCode(ctx context.Context, code string) (
 
 ### Persisting RFC 7591 DCR Clients and Bounding Abuse
 For public Dynamic Client Registration (`/api/oauth/register`):
-- Store client records in a `registered_clients` collection with a 90-day `expires_at` TTL field.
+- Validate payloads with `authutil.ValidatePublicClientRegistration` and store client records in a `registered_clients` collection with a 90-day `expires_at` TTL field.
 - Keep `netsec.DefaultRateLimiters().DCR` (10 registrations per hour per IP, burst 5, bounded to 4,096 entries) and `netsec.MaxBodyBytes(netsec.DefaultMaxOAuthRequestBodyBytes)` from `github.com/ghchinoy/mcpkit/netsec` wired in front of `/api/oauth/register` with `TRUSTED_PROXY_HOPS` set for your edge proxy (`1` on Cloud Run behind Google Front End).
 
-### Bounded Token Revocation (`token_version`)
+### Bounded Token Revocation (`token_version`) & Transient Outages
 To revoke stateless JWTs before expiry without adding a database read to every tool call:
 - Store an integer `token_version` and boolean `active` flag on each user record in `authorized_users`, and embed `tv` in issued access and refresh tokens.
-- Cache `(active, token_version)` in memory per user ID for 60 seconds during `VerifyToken`, and check `token_version` live during `refresh_token` exchanges.
+- Cache `(active, token_version)` in memory per user ID for 60 seconds during `VerifyToken`, and check `token_version` live inside a transaction during `refresh_token` exchanges.
+- When Firestore or Redis is transiently unreachable during `VerifyToken`, return `&authutil.UnavailableError{RetryAfter: 5 * time.Second, Err: err}` (matching `authutil.ErrTemporarilyUnavailable`) instead of `sdkauth.ErrInvalidToken`. `authutil.RequireBearerTokenDynamic` responds with `HTTP 503 Service Unavailable` and `Retry-After` (omitting `WWW-Authenticate`) so OAuth clients retry rather than wiping valid tokens.
 
 ## 2. Redis Adapter (Low Latency)
 

@@ -1,6 +1,6 @@
 # Architecture Deep Dive: mcp-server-go-template
 
-This document outlines the technical architecture of `mcp-server-go-template` on Go 1.27.5, `github.com/modelcontextprotocol/go-sdk` v1.9.1, [`github.com/ghchinoy/mcpkit`](https://github.com/ghchinoy/mcpkit) v0.3.2, and the MCP `2026-07-28` specification.
+This document outlines the technical architecture of `mcp-server-go-template` on Go 1.27.5, `github.com/modelcontextprotocol/go-sdk` v1.9.1, [`github.com/ghchinoy/mcpkit`](https://github.com/ghchinoy/mcpkit) v0.5.0, and the MCP `2026-07-28` specification.
 
 ---
 
@@ -33,9 +33,9 @@ Incoming Client Request (Cursor / OpenCode / Claude / Spark / agy)
              └──────────────┬────────────────┘
                             ▼
              ┌───────────────────────────────┐
-             │  sdkauth.RequireBearerToken    │
-             │ (HS256 JWT v5, issuer, aud)    │
-             │   (auth.TokenInfo in ctx)      │
+             │ authutil.RequireBearerToken   │
+             │ Dynamic (go-sdk/auth + 503)   │
+             │ (HS256 JWT v5, issuer, aud)   │
              └──────────────┬────────────────┘
                             ▼
              ┌───────────────────────────────┐
@@ -88,9 +88,10 @@ Incoming Client Request (Cursor / OpenCode / Claude / Spark / agy)
 
 The server combines `go-sdk/auth`, `go-sdk/oauthex`, `mcpkit/netsec`, and `mcpkit/authutil`:
 
-- **RFC 9728, RFC 8414 & RFC 9207:** `sdkauth.ProtectedResourceMetadataHandler` serves Protected Resource Metadata at `/.well-known/oauth-protected-resource` (plus `/mcp` and `/sse`), while `/.well-known/oauth-authorization-server` advertises endpoints and `/authorize` binds `iss`.
-- **RFC 7591 DCR & Live CIMD:** `POST /api/oauth/register` registers bounded public clients (`maxRegisteredClients = 4096`), while HTTPS `client_id` URLs resolve live through `authutil.FetchCIMD` backed by a pooled `netsec.SafeHTTPClient()`.
-- **SSRF Defense:** `netsec.SafeHTTPClient()` blocks loopback, RFC 1918 private, link-local, `0.0.0.0/8`, RFC 6598 CGNAT (`100.64.0.0/10`), NAT64 (`64:ff9b::/96`), IPv4-mapped IPv6, multicast, and unspecified ranges via `net/netip.Addr.Unmap()`, refuses CIMD redirects, and caps metadata payloads at 64 KiB.
+- **RFC 9728, RFC 8414 & RFC 9207:** `authutil.ProtectedResourceMetadataHandler` serves Protected Resource Metadata at `/.well-known/oauth-protected-resource`, `/mcp`, and `/sse`. `authutil.AuthServerMetadataHandler` serves RFC 8414 metadata at `/.well-known/oauth-authorization-server` and omits empty `jwks_uri` fields. `authutil.BuildAuthorizationRedirect` binds `iss`.
+- **RFC 7591 DCR & Cached CIMD:** `POST /api/oauth/register` checks public clients via `authutil.ValidatePublicClientRegistration` and stores them in bounded memory (`maxRegisteredClients = 4096`). HTTPS `client_id` URLs resolve through `authutil.CIMDCache` over `netsec.SafeHTTPClient()`, honoring `Cache-Control`, `ETag`, and per-URL singleflight.
+- **PKCE S256 & Dynamic Bearer Middleware:** `HandleAuthorize` and `HandleTokenExchange` call `authutil.ParseAuthorizeRequest`, `authutil.IsValidPKCEVerifier`, and constant-time `authutil.VerifyPKCEVerifier`. `AuthServer.RequireBearer` calls `authutil.RequireBearerTokenDynamic` for per-request `resource_metadata` headers and `HTTP 503` + `Retry-After` responses on `authutil.ErrTemporarilyUnavailable`.
+- **SSRF Defense:** `netsec.SafeHTTPClient()` checks target IPs in `net.Dialer.Control` so Happy Eyeballs dual-stack fallback still works. It blocks loopback, private, link-local, CGNAT, NAT64, IPv4-mapped IPv6, multicast, and unspecified ranges via `net/netip.Addr.Unmap()`. It refuses CIMD redirects and caps responses at 64 KiB.
 - **Rate Limiting & Proxy Extraction:** `netsec.DefaultRateLimiters()` enforces bounded IPv6 `/64` O(1) LRU token buckets and `netsec.MaxBodyBytes` using right-to-left `TRUSTED_PROXY_HOPS` `X-Forwarded-For` extraction.
 - **Production Fail-Closed Checks:** When `K_SERVICE` is set on Cloud Run, startup requires a 32+ byte `JWT_SIGNING_KEY` and `/authorize` returns `501 Not Implemented` until an identity provider is wired.
 

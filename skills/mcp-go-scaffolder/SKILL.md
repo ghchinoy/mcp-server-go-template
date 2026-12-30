@@ -3,7 +3,7 @@ name: mcp-go-scaffolder
 description: Autonomously scaffolds, customizes, tests, and deploys production-grade Model Context Protocol (MCP) servers in Go using the official go-sdk, github.com/ghchinoy/mcpkit, dual-transport multiplexing (Stateless Streamable HTTP + SSE), and zero-trust OAuth 2.1 authentication.
 license: Apache-2.0
 metadata:
-  version: "2.2.0"
+  version: "2.3.0"
   trigger: When creating, scaffolding, customizing, or auditing a Go MCP server.
 ---
 
@@ -13,14 +13,14 @@ Scaffolds and customizes production Go Model Context Protocol (MCP) servers on `
 
 ## Shared Plumbing via `github.com/ghchinoy/mcpkit`
 
-Import stateless transport, network security, observability, and authorization helpers from `github.com/ghchinoy/mcpkit` (depends strictly on Go stdlib and `go-sdk`) rather than re-implementing them in `package main`:
+Import stateless transport, network security, observability, and authorization helpers from `github.com/ghchinoy/mcpkit` (depends strictly on Go stdlib, `go-sdk`, and `go.yaml.in/yaml/v3`) rather than re-implementing them in `package main`:
 
-- `github.com/ghchinoy/mcpkit/transport`: `NewMultiplexer` (`Stateless: true`, SEP-2243 `MCP-Protocol-Version` routing, `GET`-only `X-Mcp-Force-Sse`, `StreamKeepAlive`, `X-Accel-Buffering: no`) and `NewHTTPServer` (`WriteTimeout: 0`).
-- `github.com/ghchinoy/mcpkit/netsec`: `SafeHTTPClient()` SSRF dialer, `ParseTrustedProxyHops`, right-to-left `ClientIP(r, hops)`, bounded `IPRateLimiter` / `DefaultRateLimiters()`, and `MaxBodyBytes` middleware.
-- `github.com/ghchinoy/mcpkit/telemetry`: Cloud Logging JSON `slog` (`NewLogger`, `NewCloudLoggingLogger`), `RequestLogger` (`X-Cloud-Trace-Context` to `logging.googleapis.com/trace`), canonical `MCPTelemetryMiddleware` (`event="mcp_request_completed"`), and opt-in `ServerHooks` for OpenTelemetry.
-- `github.com/ghchinoy/mcpkit/authutil`: Generic `RequireScope[In, Out]` and `RequireScopeWithFallback`, SSRF-safe `FetchCIMD`, RFC 8252 `ValidateRedirectURI` / `IsValidRedirectURIFormat` / `ClientAllowsRedirectURI`, `RequestBaseURL`, and RFC 8707 `MatchesAnyResource`.
-- `github.com/ghchinoy/mcpkit/skills`: SEP-2640 (`io.modelcontextprotocol/skills`) Agent Skills adapter over `embed.FS` or `os.DirFS` (`ApplyCapabilities`, `Register`, `skills/list`, `skills/get`, `resources/directory/read`, and `skill://` `resources/read` with SHA-256 digests and verbatim YAML frontmatter). Drop runtime domain skills into `runtime_skills/<name>/SKILL.md` (distinct from this build-time scaffolder skill).
-- `github.com/ghchinoy/mcpkit/feedback`: Strictly opt-in `send_feedback` MCP tool (`feedback.Attach`) with auto-captured client, protocol, and caller metadata, per-caller token-bucket rate limiting (default 5/hour), byte caps, `RequiredScope` / `Authorizer` hooks, and pluggable sinks (`SlogSink`, bounded `JSONLSink`, SSRF-safe `WebhookSink`, or custom `Sink` such as Firestore). Never auto-registered; attach only when a server explicitly configures a sink.
+- `github.com/ghchinoy/mcpkit/transport`: `NewMultiplexer` (`Stateless: true`, SEP-2243 `MCP-Protocol-Version` routing, `GET`-only `X-Mcp-Force-Sse`, `StreamKeepAlive`, `X-Accel-Buffering: no`), `RunStdio` for local CLI/stdio servers, and hardened `NewHTTPServer` (`WriteTimeout: 0`, `ReadTimeout: 0`, `ReadHeaderTimeout: 10s`, `MaxHeaderBytes: 1 MiB`).
+- `github.com/ghchinoy/mcpkit/netsec`: `SafeHTTPClient()` SSRF dialer (`net.Dialer.Control` with Happy Eyeballs), `ParseTrustedProxyHops`, right-to-left `ClientIP(r, hops)`, bounded `IPRateLimiter` / `DefaultRateLimiters()`, `MaxBodyBytes`, `IsLoopbackBind`, and exact-match `NewOriginPolicy` CORS middleware.
+- `github.com/ghchinoy/mcpkit/telemetry`: Cloud Logging JSON `slog` (`NewLogger`, stderr-safe `NewStderrLogger`), `RequestLogger` (`X-Cloud-Trace-Context` and W3C `traceparent` to `trace`, `spanId`, `trace_sampled`), canonical `MCPTelemetryMiddleware` (`event="mcp_request_completed"` with request-scoped `AddAttrs`), `RecoveryMiddleware`, composable `NewRedactingHandler`, and opt-in `ServerHooks` for OpenTelemetry.
+- `github.com/ghchinoy/mcpkit/authutil`: Per-tool `RequireScope` and `RequireAnyScope` decorators, fail-closed `StaticBearerMiddleware`, and `RequireBearerTokenDynamic` (with `503 Retry-After` outage mapping). Also provides `FetchCIMD`, `CIMDCache`, PKCE `S256` and RFC 9207 redirect helpers, `ValidatePublicClientRegistration`, RFC 8414 / 9728 metadata handlers, `WriteOAuthError`, and `RequestBaseURLWithProxyHops`.
+- `github.com/ghchinoy/mcpkit/skills`: SEP-2640 (`io.modelcontextprotocol/skills`) Agent Skills adapter over `embed.FS` or `os.DirFS` (`ApplyCapabilities`, `Register`, `skills/list`, `skills/get`, `resources/directory/read`, and `skill://` `resources/read`). Drop runtime domain skills into `runtime_skills/<name>/SKILL.md` (distinct from this build-time scaffolder skill).
+- `github.com/ghchinoy/mcpkit/feedback`: Opt-in `send_feedback` MCP tool (`feedback.Attach`) with client and caller metadata, a shareable `RateLimiter` (keyed by verified `subject` or `client_id`), `RequiredScope` / `RequiredScopes` hooks, and pluggable sinks (`SlogSink`, `os.OpenRoot`-hardened `JSONLSink`, `WebhookSink`, or a custom `Sink`). Attach only when a server configures a sink.
 
 Keep stateful persistence (in-memory maps, Firestore, PostgreSQL, Redis), OAuth consent flows, domain tools, prompts, resources, A2A executors, and CLI flags in `package main`.
 
@@ -28,10 +28,10 @@ Keep stateful persistence (in-memory maps, Firestore, PostgreSQL, Redis), OAuth 
 
 Every Go MCP server constructed by this skill enforces five architectural pillars:
 
-1. **Dual-Transport Ingress (`mcpkit/transport`):** Exposes `/mcp` as the canonical Streamable HTTP endpoint alongside `/sse` and `/` aliases, routing SEP-2243 `MCP-Protocol-Version` headers to Streamable HTTP while restricting `X-Mcp-Force-Sse` to `GET` requests so Streamable-HTTP POST handshakes are never misrouted.
-2. **Stateless Serverless Resilience (`mcpkit/transport` + `mcpkit/telemetry`):** Enables `Stateless: true`, `PropagateRequestCancellation: true`, `StreamKeepAlive`, and `WriteTimeout: 0` via `transport.NewMultiplexer` and `transport.NewHTTPServer` so Cloud Run, AWS ECS, or Fly.io deployments survive cold starts and long-lived streams without `404 session not found` errors or 60-second disconnects.
-3. **Zero-Trust Identity, Rate Limiting & SSRF Defense (`auth.go` + `mcpkit/netsec` + `mcpkit/authutil`):** Combines `go-sdk/auth` (`RequireBearerToken`, `ProtectedResourceMetadataHandler`) and `go-sdk/oauthex` (`MatchesResource`) with `netsec.SafeHTTPClient()`, `netsec.DefaultRateLimiters()`, `netsec.MaxBodyBytes`, `TRUSTED_PROXY_HOPS` IP extraction, mandatory PKCE `S256`, RFC 9207 `iss` parameters, and live SSRF-safe CIMD resolution (`authutil.FetchCIMD`).
-4. **Granular Access-Scoped Tools (`mcpkit/authutil`):** Tools declare explicit scopes (`tools:read`, `admin:access`) and complete `ToolAnnotations` (`ReadOnlyHint`, `DestructiveHint`, `IdempotentHint`, `OpenWorldHint`). Generic type-safe decorators (`authutil.RequireScope`) inspect `auth.TokenInfoFromContext` before executing tool handlers.
+1. **Dual-Transport Ingress (`mcpkit/transport`):** Exposes `/mcp` as the canonical Streamable HTTP endpoint alongside `/sse` and `/` aliases. Routes SEP-2243 `MCP-Protocol-Version` headers to Streamable HTTP and restricts `X-Mcp-Force-Sse` to `GET` requests.
+2. **Stateless Serverless Resilience (`mcpkit/transport` + `mcpkit/telemetry`):** Sets `Stateless: true`, `PropagateRequestCancellation: true`, `StreamKeepAlive`, and `WriteTimeout: 0` via `transport.NewMultiplexer` and `transport.NewHTTPServer`. Cloud Run, ECS, and Fly.io deploys survive cold starts without `404 session not found` errors or 60-second stream drops.
+3. **Zero-Trust Identity, Rate Limiting & SSRF Defense (`auth.go` + `mcpkit/netsec` + `mcpkit/authutil`):** Wires `authutil.RequireBearerTokenDynamic` (`503 Retry-After`), RFC 8414/9728 metadata handlers, `ValidatePublicClientRegistration`, `CIMDCache`, constant-time `VerifyPKCEVerifier`, and `BuildAuthorizationRedirect`. Pairs them with `netsec.SafeHTTPClient()`, `DefaultRateLimiters()`, `MaxBodyBytes`, and `TRUSTED_PROXY_HOPS`.
+4. **Granular Access-Scoped Tools (`mcpkit/authutil`):** Tools declare explicit scopes (`tools:read`, `admin:access`) and complete `ToolAnnotations` (`ReadOnlyHint`, `DestructiveHint`, `IdempotentHint`, `OpenWorldHint`). Generic type-safe decorators (`authutil.RequireScope`, `authutil.RequireAnyScope`) inspect `auth.TokenInfoFromContext` before executing tool handlers.
 5. **Sub-Millisecond Execution, Telemetry & SEP-2549 Caching (`mcp.go` + `mcpkit/telemetry`):** Active tool queries verify stateless HS256 JWT v5 tokens in memory without database roundtrips, emit canonical `event="mcp_request_completed"` JSON logs via `telemetry.MCPTelemetryMiddleware`, and emit `ttlMs` and `cacheScope` freshness hints via `SetCacheable`.
 
 ---
