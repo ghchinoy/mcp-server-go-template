@@ -4,14 +4,11 @@ import (
 	"container/list"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -29,14 +26,11 @@ import (
 
 const (
 	minSigningKeyBytes     = 32
-	minPKCEVerifierLen     = 43
-	maxPKCEVerifierLen     = 128
 	defaultTokenClockSkew  = 30 * time.Second
 	defaultAuthCodeTTL     = 5 * time.Minute
 	defaultAccessTokenTTL  = 1 * time.Hour
 	maxRegisteredClients   = 4096
 	maxPendingAuthCodes    = 4096
-	maxCachedBearerHosts   = 64
 	protectedResourcePath  = "/.well-known/oauth-protected-resource"
 	authServerMetadataPath = "/.well-known/oauth-authorization-server"
 )
@@ -59,7 +53,7 @@ type AuthServer struct {
 	publicBaseURL    string
 	trustedProxyHops atomic.Int64
 	logger           *slog.Logger
-	httpClient       *http.Client
+	cimdCache        *authutil.CIMDCache
 
 	clientsMu   sync.RWMutex
 	clients     map[string]*list.Element // value: RegisteredClient
@@ -129,7 +123,7 @@ func NewAuthServer(serverName string, logger *slog.Logger) *AuthServer {
 		serverName:    serverName,
 		publicBaseURL: publicBaseURL,
 		logger:        logger,
-		httpClient:    netsec.SafeHTTPClient(),
+		cimdCache:     authutil.NewCIMDCache(&authutil.CIMDCacheOptions{Client: netsec.SafeHTTPClient()}),
 		clients:       make(map[string]*list.Element),
 		clientOrder:   list.New(),
 		authCodes:     make(map[string]*list.Element),
@@ -273,88 +267,60 @@ func extractScopes(claims *AccessTokenClaims) []string {
 }
 
 // RequireBearer gates downstream HTTP handlers behind official go-sdk/auth
-// Bearer token verification with RFC 9728 WWW-Authenticate challenges.
-// Prebuilds and caches per-baseURL handlers to avoid per-request allocations.
+// Bearer token verification with dynamic RFC 9728 WWW-Authenticate challenges
+// and HTTP 503 Retry-After translation for transient backend outages.
 //
 // Per OAuth 2.1, bearer tokens are accepted exclusively in the Authorization header
 // (query-string token parameters are intentionally rejected).
 func (a *AuthServer) RequireBearer(next http.Handler) http.Handler {
-	if a.publicBaseURL != "" {
-		middleware := sdkauth.RequireBearerToken(a.VerifyToken, &sdkauth.RequireBearerTokenOptions{
-			ResourceMetadataURL: a.publicBaseURL + protectedResourcePath,
-			ClockSkew:           defaultTokenClockSkew,
-		})
-		return middleware(next)
-	}
-
-	var (
-		cacheMu sync.RWMutex
-		cache   = make(map[string]http.Handler)
-	)
-	getHandler := func(baseURL string) http.Handler {
-		cacheMu.RLock()
-		h, ok := cache[baseURL]
-		cacheMu.RUnlock()
-		if ok {
-			return h
-		}
-		built := sdkauth.RequireBearerToken(a.VerifyToken, &sdkauth.RequireBearerTokenOptions{
-			ResourceMetadataURL: baseURL + protectedResourcePath,
-			ClockSkew:           defaultTokenClockSkew,
-		})(next)
-		cacheMu.Lock()
-		if len(cache) < maxCachedBearerHosts {
-			cache[baseURL] = built
-		}
-		cacheMu.Unlock()
-		return built
-	}
-
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		getHandler(a.baseURL(r)).ServeHTTP(w, r)
-	})
+	return authutil.RequireBearerTokenDynamic(a.VerifyToken, &authutil.DynamicBearerOptions{
+		ResourceMetadataURLFunc: func(r *http.Request) string {
+			return a.baseURL(r) + protectedResourcePath
+		},
+		ClockSkew: defaultTokenClockSkew,
+	})(next)
 }
 
 // ── OAuth 2.1 Discovery Endpoints ───────────────────────────────────────────
 
 // HandleProtectedResourceMetadata serves RFC 9728 Protected Resource Metadata
-// using the official go-sdk/auth ProtectedResourceMetadataHandler.
+// using authutil.ProtectedResourceMetadataHandler over go-sdk/auth.
 func (a *AuthServer) HandleProtectedResourceMetadata(w http.ResponseWriter, r *http.Request) {
-	baseURL := a.baseURL(r)
-	resource := baseURL + "/mcp"
-	if strings.HasSuffix(r.URL.Path, "/sse") {
-		resource = baseURL + "/sse"
-	}
-
-	handler := sdkauth.ProtectedResourceMetadataHandler(&oauthex.ProtectedResourceMetadata{
-		Resource:               resource,
-		AuthorizationServers:   []string{baseURL},
-		ScopesSupported:        supportedScopes,
-		BearerMethodsSupported: []string{"header"},
-		ResourceName:           a.serverName,
-	})
-	handler.ServeHTTP(w, r)
+	authutil.ProtectedResourceMetadataHandler(func(req *http.Request) *oauthex.ProtectedResourceMetadata {
+		baseURL := a.baseURL(req)
+		resource := baseURL + "/mcp"
+		if strings.HasSuffix(req.URL.Path, "/sse") {
+			resource = baseURL + "/sse"
+		}
+		return &oauthex.ProtectedResourceMetadata{
+			Resource:               resource,
+			AuthorizationServers:   []string{baseURL},
+			ScopesSupported:        supportedScopes,
+			BearerMethodsSupported: []string{"header"},
+			ResourceName:           a.serverName,
+		}
+	}).ServeHTTP(w, r)
 }
 
-// HandleAuthServerMetadata serves RFC 8414 OAuth 2.0 Authorization Server Metadata.
+// HandleAuthServerMetadata serves RFC 8414 OAuth 2.0 Authorization Server Metadata
+// using authutil.AuthServerMetadataHandler (omitting empty jwks_uri for HMAC servers).
 func (a *AuthServer) HandleAuthServerMetadata(w http.ResponseWriter, r *http.Request) {
-	baseURL := a.baseURL(r)
-	meta := map[string]any{
-		"issuer":                                         baseURL,
-		"authorization_endpoint":                         baseURL + "/authorize",
-		"token_endpoint":                                 baseURL + "/api/oauth/token",
-		"registration_endpoint":                          baseURL + "/api/oauth/register",
-		"response_types_supported":                       []string{"code"},
-		"grant_types_supported":                          []string{"authorization_code"},
-		"code_challenge_methods_supported":               []string{"S256"},
-		"token_endpoint_auth_methods_supported":          []string{"none"},
-		"scopes_supported":                               supportedScopes,
-		"client_id_metadata_document_supported":          true,
-		"authorization_response_iss_parameter_supported": true,
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	_ = json.NewEncoder(w).Encode(meta)
+	authutil.AuthServerMetadataHandler(func(req *http.Request) *oauthex.AuthServerMeta {
+		baseURL := a.baseURL(req)
+		return &oauthex.AuthServerMeta{
+			Issuer:                                     baseURL,
+			AuthorizationEndpoint:                      baseURL + "/authorize",
+			TokenEndpoint:                              baseURL + "/api/oauth/token",
+			RegistrationEndpoint:                       baseURL + "/api/oauth/register",
+			ResponseTypesSupported:                     []string{"code"},
+			GrantTypesSupported:                        []string{"authorization_code"},
+			CodeChallengeMethodsSupported:              []string{"S256"},
+			TokenEndpointAuthMethodsSupported:          []string{"none"},
+			ScopesSupported:                            supportedScopes,
+			ClientIDMetadataDocumentSupported:          true,
+			AuthorizationResponseIssParameterSupported: true,
+		}
+	}).ServeHTTP(w, r)
 }
 
 // ── Dynamic Client Registration (RFC 7591) ──────────────────────────────────
@@ -366,21 +332,15 @@ func (a *AuthServer) HandleClientRegistration(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	var req struct {
-		RedirectURIs []string `json:"redirect_uris"`
-		ClientName   string   `json:"client_name"`
-	}
+	var req oauthex.ClientRegistrationMetadata
 	r.Body = http.MaxBytesReader(w, r.Body, authutil.MaxCIMDResponseBytes)
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.RedirectURIs) == 0 {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "Invalid client registration payload", http.StatusBadRequest)
 		return
 	}
-
-	for _, rawURI := range req.RedirectURIs {
-		if !authutil.IsValidRedirectURIFormat(rawURI) {
-			http.Error(w, "Invalid redirect_uri in client registration", http.StatusBadRequest)
-			return
-		}
+	if err := authutil.ValidatePublicClientRegistration(&req, nil); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
 
 	clientID := "mcp-client-" + uuid.New().String()
@@ -493,36 +453,24 @@ func (a *AuthServer) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	q := r.URL.Query()
-	clientID := q.Get("client_id")
-	redirectURI := q.Get("redirect_uri")
-	state := q.Get("state")
-	codeChallenge := q.Get("code_challenge")
-	codeChallengeMethod := q.Get("code_challenge_method")
-	resource := q.Get("resource")
-	scope := q.Get("scope")
-
-	if clientID == "" || redirectURI == "" || codeChallenge == "" {
-		http.Error(w, "Missing required OAuth parameters (client_id, redirect_uri, code_challenge)", http.StatusBadRequest)
-		return
-	}
-	if codeChallengeMethod != "S256" {
-		http.Error(w, "OAuth 2.1 requires code_challenge_method=S256", http.StatusBadRequest)
-		return
-	}
-
-	client, err := a.resolveClient(r.Context(), clientID)
+	authReq, err := authutil.ParseAuthorizeRequest(r.URL.Query())
 	if err != nil {
-		a.reqLogger(r).Warn("rejected OAuth client", "client_id", clientID, "error", err)
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	client, err := a.resolveClient(r.Context(), authReq.ClientID)
+	if err != nil {
+		a.reqLogger(r).Warn("rejected OAuth client", "client_id", authReq.ClientID, "error", err)
 		http.Error(w, "Unknown or invalid OAuth client", http.StatusBadRequest)
 		return
 	}
-	if !authutil.ClientAllowsRedirectURI(client.RedirectURIs, redirectURI) {
+	if !authutil.ClientAllowsRedirectURI(client.RedirectURIs, authReq.RedirectURI) {
 		http.Error(w, "redirect_uri is not registered for this client", http.StatusBadRequest)
 		return
 	}
 
-	if resource != "" && !a.isAllowedResource(r, resource) {
+	if authReq.Resource != "" && !a.isAllowedResource(r, authReq.Resource) {
 		http.Error(w, "Requested resource is not served by this MCP server", http.StatusBadRequest)
 		return
 	}
@@ -531,32 +479,25 @@ func (a *AuthServer) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	code := "code-" + uuid.New().String()
 	authCode := AuthCode{
 		Code:                code,
-		ClientID:            clientID,
-		RedirectURI:         redirectURI,
-		CodeChallenge:       codeChallenge,
-		CodeChallengeMethod: codeChallengeMethod,
-		Resource:            resource,
-		Scope:               scope,
+		ClientID:            authReq.ClientID,
+		RedirectURI:         authReq.RedirectURI,
+		CodeChallenge:       authReq.CodeChallenge,
+		CodeChallengeMethod: authReq.CodeChallengeMethod,
+		Resource:            authReq.Resource,
+		Scope:               authReq.Scope,
 		UserID:              "developer@example.com",
 		ExpiresAt:           now.Add(defaultAuthCodeTTL),
 	}
 
 	a.storeAuthCode(authCode, now)
 
-	parsedRedirect, err := url.Parse(redirectURI)
+	redirectLocation, err := authutil.BuildAuthorizationRedirect(authReq.RedirectURI, code, authReq.State, a.baseURL(r))
 	if err != nil {
 		http.Error(w, "Invalid redirect_uri", http.StatusBadRequest)
 		return
 	}
-	params := parsedRedirect.Query()
-	params.Set("code", code)
-	params.Set("iss", a.baseURL(r))
-	if state != "" {
-		params.Set("state", state)
-	}
-	parsedRedirect.RawQuery = params.Encode()
 
-	http.Redirect(w, r, parsedRedirect.String(), http.StatusFound)
+	http.Redirect(w, r, redirectLocation, http.StatusFound)
 }
 
 func (a *AuthServer) isAllowedResource(r *http.Request, resource string) bool {
@@ -580,7 +521,7 @@ func (a *AuthServer) resolveClient(ctx context.Context, clientID string) (Regist
 	}
 
 	if strings.HasPrefix(clientID, "https://") {
-		return authutil.FetchCIMD(ctx, a.httpClient, clientID)
+		return a.cimdCache.Resolve(ctx, clientID)
 	}
 
 	return RegisteredClient{}, fmt.Errorf("client %q is not registered", clientID)
@@ -595,13 +536,13 @@ func (a *AuthServer) HandleTokenExchange(w http.ResponseWriter, r *http.Request)
 
 	r.Body = http.MaxBytesReader(w, r.Body, authutil.MaxCIMDResponseBytes)
 	if err := r.ParseForm(); err != nil {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "Malformed token request body")
+		authutil.WriteOAuthError(w, http.StatusBadRequest, "invalid_request", "Malformed token request body")
 		return
 	}
 
 	grantType := r.FormValue("grant_type")
 	if grantType != "authorization_code" {
-		writeOAuthError(w, http.StatusBadRequest, "unsupported_grant_type", "grant_type must be authorization_code")
+		authutil.WriteOAuthError(w, http.StatusBadRequest, "unsupported_grant_type", "grant_type must be authorization_code")
 		return
 	}
 
@@ -612,34 +553,31 @@ func (a *AuthServer) HandleTokenExchange(w http.ResponseWriter, r *http.Request)
 	resource := r.FormValue("resource")
 
 	if code == "" || clientID == "" || redirectURI == "" {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "code, client_id, and redirect_uri are required")
+		authutil.WriteOAuthError(w, http.StatusBadRequest, "invalid_request", "code, client_id, and redirect_uri are required")
 		return
 	}
-	if len(codeVerifier) < minPKCEVerifierLen || len(codeVerifier) > maxPKCEVerifierLen {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "PKCE code_verifier must be 43 to 128 characters")
+	if !authutil.IsValidPKCEVerifier(codeVerifier) {
+		authutil.WriteOAuthError(w, http.StatusBadRequest, "invalid_grant", "PKCE code_verifier must be 43 to 128 unreserved RFC 7636 characters")
 		return
 	}
 
 	authCode, exists := a.consumeAuthCode(code)
 
 	if !exists || time.Now().After(authCode.ExpiresAt) {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "Authorization code invalid or expired")
+		authutil.WriteOAuthError(w, http.StatusBadRequest, "invalid_grant", "Authorization code invalid or expired")
 		return
 	}
 	if clientID != authCode.ClientID {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "client_id mismatch")
+		authutil.WriteOAuthError(w, http.StatusBadRequest, "invalid_grant", "client_id mismatch")
 		return
 	}
 	if !authutil.ValidateRedirectURI(authCode.RedirectURI, redirectURI) {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "Redirect URI mismatch")
+		authutil.WriteOAuthError(w, http.StatusBadRequest, "invalid_grant", "Redirect URI mismatch")
 		return
 	}
 
-	// Verify PKCE S256 verifier
-	h := sha256.Sum256([]byte(codeVerifier))
-	computedChallenge := base64.RawURLEncoding.EncodeToString(h[:])
-	if computedChallenge != authCode.CodeChallenge {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "PKCE code verification failed")
+	if !authutil.VerifyPKCEVerifier(codeVerifier, authCode.CodeChallenge) {
+		authutil.WriteOAuthError(w, http.StatusBadRequest, "invalid_grant", "PKCE code verification failed")
 		return
 	}
 
@@ -647,11 +585,11 @@ func (a *AuthServer) HandleTokenExchange(w http.ResponseWriter, r *http.Request)
 	effectiveResource := authCode.Resource
 	if resource != "" {
 		if !a.isAllowedResource(r, resource) {
-			writeOAuthError(w, http.StatusBadRequest, "invalid_target", "Requested resource is not served by this MCP server")
+			authutil.WriteOAuthError(w, http.StatusBadRequest, "invalid_target", "Requested resource is not served by this MCP server")
 			return
 		}
 		if effectiveResource != "" && !oauthex.MatchesResource([]string{effectiveResource}, resource) {
-			writeOAuthError(w, http.StatusBadRequest, "invalid_target", "Requested resource does not match authorization grant")
+			authutil.WriteOAuthError(w, http.StatusBadRequest, "invalid_target", "Requested resource does not match authorization grant")
 			return
 		}
 		effectiveResource = resource
@@ -663,7 +601,7 @@ func (a *AuthServer) HandleTokenExchange(w http.ResponseWriter, r *http.Request)
 	grantedScopes := []string{"tools:read", "tools:execute"}
 	token, err := a.GenerateAccessTokenForResource(authCode.UserID, grantedScopes, defaultAccessTokenTTL, a.baseURL(r), effectiveResource)
 	if err != nil {
-		writeOAuthError(w, http.StatusInternalServerError, "server_error", "Failed to generate token")
+		authutil.WriteOAuthError(w, http.StatusInternalServerError, "server_error", "Failed to generate token")
 		return
 	}
 
@@ -680,16 +618,6 @@ func (a *AuthServer) HandleTokenExchange(w http.ResponseWriter, r *http.Request)
 		"token_type":   "Bearer",
 		"expires_in":   int(defaultAccessTokenTTL.Seconds()),
 		"scope":        strings.Join(grantedScopes, " "),
-	})
-}
-
-func writeOAuthError(w http.ResponseWriter, status int, errCode, errDesc string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{
-		"error":             errCode,
-		"error_description": errDesc,
 	})
 }
 
