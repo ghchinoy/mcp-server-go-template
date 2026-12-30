@@ -17,7 +17,7 @@ When no sink is configured, skip `feedback.Attach` so your server keeps a minima
 
 `mcpkit/feedback` ships three zero-dependency sinks:
 
-* **`SlogSink`:** Emits structured `event="mcp_feedback_received"` log records via `telemetry.LoggerFromContext`, preserving Cloud Trace correlation (`logging.googleapis.com/trace`) on Cloud Run.
+* **`SlogSink`:** Emits structured `event="mcp_feedback_received"` log records via `telemetry.LoggerFromContext`, preserving Cloud Trace correlation (`logging.googleapis.com/trace`, `spanId`, and `trace_sampled`) on Cloud Run.
 * **`JSONLSink`:** Appends newline-delimited JSON entries to a local file (`0600`) under a mutex, refuses symlinks, and enforces configurable file (`10 MiB`) and line (`16 KiB`) size caps.
 * **`WebhookSink`:** Sends HTTPS JSON `POST` requests through `netsec.SafeHTTPClient()` to block private and loopback SSRF targets, and automatically sets `ToolAnnotations.OpenWorldHint` to `true`.
 
@@ -61,16 +61,22 @@ func (s *FirestoreSink) Write(ctx context.Context, entry feedback.Entry) error {
 }
 ```
 
-Wire the custom sink with an optional `SubjectExtractor` if your server attaches user identity outside `go-sdk/auth.TokenInfo`:
+Wire the custom sink with `TokenInfoExtractor` (for PAT or custom-context auth) or `SubjectExtractor`, and share a `feedback.RateLimiter` if your stateless server constructs a fresh `*mcp.Server` per HTTP request:
 
 ```go
+sharedLimiter := feedback.NewRateLimiter(feedback.RateLimitConfig{
+    PerHour: 5,
+    Burst:   5,
+})
+
 err := feedback.Attach(server, &feedback.Options{
-    Sink:          &FirestoreSink{client: fsClient, collection: "mcp_feedback"},
-    ServerName:    "my-mcp-server",
-    ServerVersion: "1.0.0",
-    SubjectExtractor: func(ctx context.Context) (string, string) {
-        claims := ClaimsFromContext(ctx)
-        return claims.Subject, claims.ClientID
+    Sink:           &FirestoreSink{client: fsClient, collection: "mcp_feedback"},
+    ServerName:     "my-mcp-server",
+    ServerVersion:  "1.0.0",
+    RequiredScopes: []string{"feedback:write", "mcp:write"},
+    RateLimiter:    sharedLimiter,
+    TokenInfoExtractor: func(ctx context.Context) *sdkauth.TokenInfo {
+        return CustomTokenInfoFromContext(ctx)
     },
     Authorizer: func(ctx context.Context) error {
         if IsSuspended(ctx) {
@@ -81,7 +87,7 @@ err := feedback.Attach(server, &feedback.Options{
 })
 ```
 
-When `SubjectExtractor` is nil, `feedback.Attach` reads `UserID` and `Extra["client_id"]` from `go-sdk/auth.TokenInfoFromContext(ctx)`.
+When `TokenInfoExtractor` is nil, `feedback.Attach` reads `go-sdk/auth.TokenInfoFromContext(ctx)`. When `SubjectExtractor` is nil, `feedback.Attach` derives `Subject` and `ClientID` from `TokenInfoExtractor` (reading `UserID` and `Extra["client_id"]`).
 
 ---
 
@@ -99,7 +105,7 @@ When `SubjectExtractor` is nil, `feedback.Attach` reads `UserID` and `Extra["cli
 
 Every registered `send_feedback` handler enforces four production guardrails before invoking your `Sink`:
 
-1. **Per-caller rate limiting:** A bounded O(1) LRU token bucket (`4096` tracked callers plus a shared overflow bucket) defaults to `5` submissions per hour with a burst of `5`, keyed by subject, OAuth `client_id`, or client name.
+1. **Per-caller rate limiting:** A bounded O(1) LRU token bucket (`4096` tracked callers plus a shared overflow bucket) defaults to `5` submissions per hour with a burst of `5`, keyed by subject, OAuth `client_id`, or client name. Reuse one shared `*mcp.Server` across stateless requests, or pass a long-lived `*feedback.RateLimiter` from `feedback.NewRateLimiter` via `Options.RateLimiter` when constructing a server per request.
 2. **Input size bounds:** Default caps reject messages over `4096` bytes, `tool_name` values over `128` bytes, and `context` maps exceeding `16` entries or `2048` combined bytes.
-3. **Authorization hooks:** `RequiredScope` delegates to `authutil.RequireScope`, and `Authorizer` runs before rate limiting or sink writes.
+3. **Authorization hooks:** `RequiredScope` and OR-semantics `RequiredScopes` delegate to `authutil.RequireScope` / `authutil.RequireAnyScope` (or `TokenInfoExtractor` when configured), and `Authorizer` runs before rate limiting or sink writes.
 4. **Error redaction:** Sink failures log full diagnostics server-side (`event="mcp_feedback_write_failed"`) and return a generic `CallToolResult{IsError: true}` message so internal paths or backend URLs never leak to the model.
