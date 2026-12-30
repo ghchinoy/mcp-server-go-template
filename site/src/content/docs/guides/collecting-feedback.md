@@ -105,7 +105,7 @@ When `TokenInfoExtractor` is nil, `feedback.Attach` reads `go-sdk/auth.TokenInfo
 
 Every registered `send_feedback` handler enforces four production guardrails before invoking your `Sink`:
 
-1. **Per-caller rate limiting:** A bounded O(1) LRU token bucket (`4096` tracked callers plus a shared overflow bucket) defaults to `5` submissions per hour with a burst of `5`, keyed by subject, OAuth `client_id`, or client name. Reuse one shared `*mcp.Server` across stateless requests, or pass a long-lived `*feedback.RateLimiter` from `feedback.NewRateLimiter` via `Options.RateLimiter` when constructing a server per request.
+1. **Per-caller rate limiting:** A bounded O(1) LRU token bucket (`4096` tracked callers plus a shared overflow bucket) defaults to `5` submissions per hour with a burst of `5`, keyed by verified `subject` or OAuth `client_id` (unauthenticated callers share an `"anonymous"` bucket). Reuse one shared `*mcp.Server` across stateless requests, or pass a long-lived `*feedback.RateLimiter` from `feedback.NewRateLimiter` via `Options.RateLimiter` when constructing a server per request.
 2. **Input size bounds:** Default caps reject messages over `4096` bytes, `tool_name` values over `128` bytes, and `context` maps exceeding `16` entries or `2048` combined bytes.
 3. **Authorization hooks:** `RequiredScope` and OR-semantics `RequiredScopes` delegate to `authutil.RequireScope` / `authutil.RequireAnyScope` (or `TokenInfoExtractor` when configured), and `Authorizer` runs before rate limiting or sink writes.
 4. **Error redaction:** Sink failures log full diagnostics server-side (`event="mcp_feedback_write_failed"`) and return a generic `CallToolResult{IsError: true}` message so internal paths or backend URLs never leak to the model.
