@@ -103,6 +103,7 @@ func buildHTTPMuxWithOptions(
 	if enforceAuth {
 		mcpHandler = authServer.RequireBearer(mcpHandler)
 	}
+	mcpHandler = netsec.PrivateNoStoreMiddleware()(mcpHandler)
 	mcpHandler = netsec.MaxBodyBytes(netsec.DefaultMaxMCPRequestBodyBytes)(mcpHandler)
 	mcpHandler = limiters.MCP.Middleware("mcp", 5, rateLimitOpts...)(mcpHandler)
 	mcpHandler = http.NewCrossOriginProtection().Handler(mcpHandler)
@@ -202,6 +203,9 @@ func executeCLI() {
 		Short: "Generate a stateless Bearer JWT for local testing",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
+			if err := validateProductionSigningKey(); err != nil {
+				return err
+			}
 			authServer := NewAuthServer(serverName, telemetry.NewLogger())
 			scopes := []string{"tools:read", "tools:execute"}
 			scopes = append(scopes, extraScopes...)

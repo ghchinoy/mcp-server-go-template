@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -87,13 +88,15 @@ type AccessTokenClaims struct {
 	TokenType string   `json:"type,omitempty"`
 }
 
-// validateProductionSigningKey enforces that managed Cloud Run deployments
-// (K_SERVICE != "") configure an explicit, high-entropy JWT_SIGNING_KEY.
+// validateProductionSigningKey enforces that any explicitly configured
+// JWT_SIGNING_KEY is at least 32 bytes in all environments, and that managed
+// Cloud Run deployments (K_SERVICE != "") do not fall back to an ephemeral key.
 func validateProductionSigningKey() error {
-	if strings.TrimSpace(os.Getenv("K_SERVICE")) == "" {
-		return nil
+	raw := os.Getenv("JWT_SIGNING_KEY")
+	if raw != "" && len(raw) < minSigningKeyBytes {
+		return fmt.Errorf("JWT_SIGNING_KEY must be at least %d bytes when set", minSigningKeyBytes)
 	}
-	if len(os.Getenv("JWT_SIGNING_KEY")) < minSigningKeyBytes {
+	if strings.TrimSpace(os.Getenv("K_SERVICE")) != "" && len(raw) < minSigningKeyBytes {
 		return fmt.Errorf("JWT_SIGNING_KEY must be set to at least %d bytes when running in production (K_SERVICE is set)", minSigningKeyBytes)
 	}
 	return nil
@@ -445,11 +448,12 @@ func (a *AuthServer) consumeAuthCode(code string) (AuthCode, bool) {
 // HandleAuthorize validates the client (DCR or SSRF-safe CIMD), verifies PKCE S256
 // parameters, and issues an ephemeral authorization code with RFC 9207 iss binding.
 //
-// In production (K_SERVICE != ""), demo auto-approval is refused with 501 unless
-// an interactive identity provider and consent UI are wired (or ALLOW_DEMO_AUTHORIZE=true).
+// Demo auto-approval is refused with 501 Not Implemented unless
+// ALLOW_DEMO_AUTHORIZE=true is explicitly set, or K_SERVICE is unset and the
+// request originates from a local loopback client and host.
 func (a *AuthServer) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
-	if strings.TrimSpace(os.Getenv("K_SERVICE")) != "" && os.Getenv("ALLOW_DEMO_AUTHORIZE") != "true" {
-		http.Error(w, "Interactive user authentication and consent are not configured for production; integrate an identity provider before exposing /authorize", http.StatusNotImplemented)
+	if !a.allowDemoAuthorize(r) {
+		http.Error(w, "Interactive user authentication and consent are not configured; integrate an identity provider before exposing /authorize", http.StatusNotImplemented)
 		return
 	}
 
@@ -498,6 +502,20 @@ func (a *AuthServer) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 
 	http.Redirect(w, r, redirectLocation, http.StatusFound)
+}
+
+func (a *AuthServer) allowDemoAuthorize(r *http.Request) bool {
+	if os.Getenv("ALLOW_DEMO_AUTHORIZE") == "true" {
+		return true
+	}
+	if strings.TrimSpace(os.Getenv("K_SERVICE")) != "" {
+		return false
+	}
+	if r == nil || !netsec.IsLoopbackBind(r.Host) {
+		return false
+	}
+	addr, err := netip.ParseAddr(netsec.ClientIP(r, a.proxyHops()))
+	return err == nil && addr.IsLoopback()
 }
 
 func (a *AuthServer) isAllowedResource(r *http.Request, resource string) bool {

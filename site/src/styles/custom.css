@@ -17,7 +17,7 @@
 :root[data-theme='light'] {
   /* Light mode: Invert background and text variables */
   --sl-color-accent-low: #d1fae5;
-  --sl-color-accent: #059669;
+  --sl-color-accent: #047857;
   --sl-color-accent-high: #064e3b;
 
   --sl-color-white: #0f172a;       /* Dark text */
@@ -71,4 +71,16 @@
   :root:not([data-theme='dark']) .light-only {
     display: block !important;
   }
+}
+
+/* Keyboard-accessible horizontal scrolling for wide Markdown tables */
+.table-scroll-container {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.table-scroll-container:focus-visible {
+  outline: 2px solid var(--sl-color-accent);
+  outline-offset: 2px;
+  border-radius: 4px;
 }

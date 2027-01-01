@@ -19,8 +19,8 @@ This template splits wire protocol handling, shared plumbing, and domain code in
 
 ## Visual Request Pipeline
 
-<img class="dark-only" src="/mcp-server-go-template/images/architecture.webp" alt="Go MCP Server Ingress Architecture (Dark Theme)" />
-<img class="light-only" src="/mcp-server-go-template/images/architecture-light.webp" alt="Go MCP Server Ingress Architecture (Light Theme)" />
+<img class="dark-only" src="/mcp-server-go-template/images/architecture.webp" alt="Go MCP Server ingress pipeline: AI clients connect through CrossOriginProtection, netsec IPv6 /64 rate limiting and MaxBodyBytes, authutil OAuth 2.1 Bearer JWT verification, transport.Multiplexer routing Streamable HTTP (/mcp) and legacy SSE (/sse), telemetry.MCPTelemetryMiddleware, and the MCP router enforcing per-tool RequireScope and SEP-2640 skills." />
+<img class="light-only" src="/mcp-server-go-template/images/architecture-light.webp" alt="Go MCP Server ingress pipeline: AI clients connect through CrossOriginProtection, netsec IPv6 /64 rate limiting and MaxBodyBytes, authutil OAuth 2.1 Bearer JWT verification, transport.Multiplexer routing Streamable HTTP (/mcp) and legacy SSE (/sse), telemetry.MCPTelemetryMiddleware, and the MCP router enforcing per-tool RequireScope and SEP-2640 skills." />
 
 ---
 

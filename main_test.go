@@ -264,6 +264,8 @@ func TestAuth_RequireBearerAndPKCE(t *testing.T) {
 	badAuthReq := httptest.NewRequest(http.MethodGet,
 		fmt.Sprintf("/authorize?client_id=%s&redirect_uri=%s&code_challenge=%s&code_challenge_method=S256",
 			url.QueryEscape(regClient.ClientID), url.QueryEscape("https://evil.example/cb"), codeChallenge), nil)
+	badAuthReq.Host = strings.TrimPrefix(ts.URL, "http://")
+	badAuthReq.RemoteAddr = "127.0.0.1:12345"
 	badAuthRec := httptest.NewRecorder()
 	authServer.HandleAuthorize(badAuthRec, badAuthReq)
 	if badAuthRec.Code != http.StatusBadRequest {
@@ -279,6 +281,7 @@ func TestAuth_RequireBearerAndPKCE(t *testing.T) {
 	)
 	authReq := httptest.NewRequest(http.MethodGet, authURL, nil)
 	authReq.Host = strings.TrimPrefix(ts.URL, "http://")
+	authReq.RemoteAddr = "127.0.0.1:12345"
 	authRec := httptest.NewRecorder()
 	authServer.HandleAuthorize(authRec, authReq)
 
@@ -397,22 +400,45 @@ func TestAuthServer_EphemeralKeyAndProductionGuardrails(t *testing.T) {
 	t.Setenv("JWT_SIGNING_KEY", "")
 	t.Setenv("K_SERVICE", "")
 
+	if err := validateProductionSigningKey(); err != nil {
+		t.Errorf("validateProductionSigningKey(local unset key) = %v, want nil", err)
+	}
+
 	a1 := NewAuthServer("test-server", testLogger())
 	a2 := NewAuthServer("test-server", testLogger())
 	if bytes.Equal(a1.signingKey, a2.signingKey) {
 		t.Error("NewAuthServer generated identical signing keys when JWT_SIGNING_KEY is unset, want ephemeral random keys")
 	}
 
+	// Explicit short signing key must be rejected even outside Cloud Run.
+	t.Setenv("JWT_SIGNING_KEY", "too-short")
+	if err := validateProductionSigningKey(); err == nil {
+		t.Error("validateProductionSigningKey(local short key) = nil, want error")
+	}
+
+	// Non-loopback /authorize must fail closed even when K_SERVICE is unset.
+	remoteReq := httptest.NewRequest(http.MethodGet, "/authorize?client_id=x&redirect_uri=http://127.0.0.1:8080/cb&code_challenge=abc&code_challenge_method=S256", nil)
+	remoteReq.Host = "mcp.example.com"
+	remoteReq.RemoteAddr = "203.0.113.10:443"
+	remoteRec := httptest.NewRecorder()
+	a1.HandleAuthorize(remoteRec, remoteReq)
+	if remoteRec.Code != http.StatusNotImplemented {
+		t.Errorf("HandleAuthorize(non-loopback, K_SERVICE unset) status = %d, want 501", remoteRec.Code)
+	}
+
+	t.Setenv("JWT_SIGNING_KEY", "")
 	t.Setenv("K_SERVICE", "prod-mcp")
 	if err := validateProductionSigningKey(); err == nil {
 		t.Error("validateProductionSigningKey(K_SERVICE=prod-mcp, unset key) = nil, want error")
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/authorize?client_id=x&redirect_uri=http://127.0.0.1:8080/cb&code_challenge=abc&code_challenge_method=S256", nil)
+	req.Host = "127.0.0.1:8080"
+	req.RemoteAddr = "127.0.0.1:12345"
 	rec := httptest.NewRecorder()
 	a1.HandleAuthorize(rec, req)
 	if rec.Code != http.StatusNotImplemented {
-		t.Errorf("HandleAuthorize(K_SERVICE=prod-mcp) status = %d, want 501", rec.Code)
+		t.Errorf("HandleAuthorize(K_SERVICE=prod-mcp, loopback) status = %d, want 501", rec.Code)
 	}
 }
 
